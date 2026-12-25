@@ -1,5 +1,5 @@
-const SHELL_CACHE = 'hv-shell-v3';
-const DICT_CACHE = 'hv-dict-v1';
+const SHELL_CACHE = 'hv-shell-v4';
+const DICT_CACHE = 'hv-dict-v2';
 
 const APP_SHELL_ASSETS = [
   './',
@@ -52,8 +52,12 @@ self.addEventListener('fetch', event => {
     return;
   }
 
-  // Runtime cache for Free Dictionary API examples/phonetics/audio
-  if (url.hostname === 'api.dictionaryapi.dev') {
+  // Runtime cache for CORS-verified real example/phonetic APIs
+  if (
+    url.hostname === 'api.dictionaryapi.dev'
+    || url.hostname === 'en.wiktionary.org'
+    || url.hostname === 'api.tatoeba.org'
+  ) {
     event.respondWith(cacheFirst(req, DICT_CACHE));
     return;
   }
