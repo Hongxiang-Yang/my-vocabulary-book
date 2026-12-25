@@ -12,6 +12,7 @@ import {
   computeFuture7DaysPlan,
   computeNextSrs,
   computeStreakDays,
+  dayKeyToDueIso,
   findNextUpcomingReview,
   getStudyDayKey,
   isDueOnDay,
@@ -19,6 +20,7 @@ import {
   previewIntervals,
   ratingFromSwipe,
 } from './srs.js';
+import { tokenizeContextSentence, lemmatizeWord } from './parser.js';
 import { migrateRecords } from './migrate.js';
 import {
   enqueuePendingAction,
@@ -27,8 +29,10 @@ import {
   reconcileServerRecords,
 } from './sync.js';
 import {
+  extractContainingSentence,
   fetchDictionaryContext,
   highlightTargetInSentence,
+  lookupWordDetails,
   readContextCache,
   writeContextCache,
 } from './context.js';
@@ -52,10 +56,19 @@ const state = {
   pendingActions: readJson(KEYS.PENDING, []),
   contextCache: readContextCache(),
   dailyLimit: readDailyLimit(),
-  tab: 'today', // today | capture | library | me
-  view: 'loading', // loading | today | review | complete | empty | capture | library | me
+  tab: 'today',
+  view: 'loading',
+  capMode: 'sentence', // sentence | manual
+  captureTokens: [],
+  selectedTokenKeys: new Set(),
+  manualLookupSeq: 0,
+  manualLookupTimer: 0,
+  manualMeta: {},
   libQuery: '',
   libFilter: 'all',
+  editingWordId: '',
+  deleteConfirmArmed: false,
+  isBackfilling: false,
   isFlipped: false,
   isEditingContext: false,
   isGradingTransition: false,
@@ -70,15 +83,7 @@ const state = {
   bannerTone: 'warn',
 };
 
-const swipeState = {
-  active: false,
-  pointerId: null,
-  startX: 0,
-  startY: 0,
-  dx: 0,
-  lockedHorizontal: false,
-};
-
+const swipeState = { active: false, pointerId: null, startX: 0, startY: 0, dx: 0, lockedHorizontal: false };
 const $ = id => document.getElementById(id);
 
 const els = {
@@ -129,9 +134,11 @@ const els = {
   collocationsList: $('collocationsList'),
   editContextToggle: $('editContextToggle'),
   backContextText: $('backContextText'),
+  backSourceRef: $('backSourceRef'),
   backNoteText: $('backNoteText'),
   editContextForm: $('editContextForm'),
   editSentenceInput: $('editSentenceInput'),
+  editSourceInput: $('editSourceInput'),
   editNoteInput: $('editNoteInput'),
   cancelContextBtn: $('cancelContextBtn'),
   fullDetailBox: $('fullDetailBox'),
@@ -150,14 +157,57 @@ const els = {
   completeExtraBtn: $('completeExtraBtn'),
   emptySub: $('emptySub'),
   emptyRefreshBtn: $('emptyRefreshBtn'),
+  // Capture
+  capSegBtns: [...document.querySelectorAll('[data-cap-mode]')],
+  captureSentencePanel: $('captureSentencePanel'),
+  captureManualPanel: $('captureManualPanel'),
+  captureTextInput: $('captureTextInput'),
+  captureSourceInput: $('captureSourceInput'),
+  captureTokensWrap: $('captureTokensWrap'),
+  captureTokenArea: $('captureTokenArea'),
+  clearTokensBtn: $('clearTokensBtn'),
+  captureFeedback: $('captureFeedback'),
+  saveSelectedBtn: $('saveSelectedBtn'),
+  manualWordInput: $('manualWordInput'),
+  manualLookupBtn: $('manualLookupBtn'),
+  manualSentenceInput: $('manualSentenceInput'),
+  manualFillExampleBtn: $('manualFillExampleBtn'),
+  manualMeaningInput: $('manualMeaningInput'),
+  manualSourceInput: $('manualSourceInput'),
+  manualFullInput: $('manualFullInput'),
+  manualFeedback: $('manualFeedback'),
+  manualSaveBtn: $('manualSaveBtn'),
+  // Library
   libraryTotalCount: $('libraryTotalCount'),
   librarySearch: $('librarySearch'),
   libraryFilterChips: [...document.querySelectorAll('[data-lib-filter]')],
+  backfillCard: $('backfillCard'),
+  backfillTitle: $('backfillTitle'),
+  backfillSub: $('backfillSub'),
+  backfillRunBtn: $('backfillRunBtn'),
   libraryList: $('libraryList'),
+  // Editor Sheet
+  wordEditorBackdrop: $('wordEditorBackdrop'),
+  closeSheetBtn: $('closeSheetBtn'),
+  sheetWordTitle: $('sheetWordTitle'),
+  sheetWordMeta: $('sheetWordMeta'),
+  sheetForm: $('sheetForm'),
+  sheetMeaningInput: $('sheetMeaningInput'),
+  sheetSentenceInput: $('sheetSentenceInput'),
+  sheetFetchExampleBtn: $('sheetFetchExampleBtn'),
+  sheetCollocationsInput: $('sheetCollocationsInput'),
+  sheetSourceInput: $('sheetSourceInput'),
+  sheetNoteInput: $('sheetNoteInput'),
+  sheetFullTranslation: $('sheetFullTranslation'),
+  sheetFeedback: $('sheetFeedback'),
+  sheetRelookupBtn: $('sheetRelookupBtn'),
+  sheetDeleteBtn: $('sheetDeleteBtn'),
+  // Me
   dailyLimitSelect: $('dailyLimitSelect'),
   themeSelect: $('themeSelect'),
   soundCheckbox: $('soundCheckbox'),
   meSyncDetail: $('meSyncDetail'),
+  meCoverageText: $('meCoverageText'),
   meRefreshBtn: $('meRefreshBtn'),
   exportJsonBtn: $('exportJsonBtn'),
   pwaStatusText: $('pwaStatusText'),
@@ -176,24 +226,16 @@ registerServiceWorker();
 bootstrap();
 
 function bindEvents() {
-  els.brandHome.addEventListener('click', e => {
-    e.preventDefault();
-    switchTab('today');
-  });
-
-  els.navTabs.forEach(tabBtn => {
-    tabBtn.addEventListener('click', () => switchTab(tabBtn.dataset.tab));
-  });
+  els.brandHome.addEventListener('click', e => { e.preventDefault(); switchTab('today'); });
+  els.navTabs.forEach(btn => btn.addEventListener('click', () => switchTab(btn.dataset.tab)));
 
   els.soundBtn.addEventListener('click', () => toggleSound(!state.soundEnabled));
   els.soundCheckbox.addEventListener('change', () => toggleSound(els.soundCheckbox.checked));
-
   els.themeSelect.addEventListener('change', () => {
     state.theme = els.themeSelect.value;
     localStorage.setItem(KEYS.THEME, state.theme);
     applyTheme(state.theme);
   });
-
   els.dailyLimitSelect.addEventListener('change', () => {
     state.dailyLimit = Number(els.dailyLimitSelect.value || DAILY_LIMIT_DEFAULT);
     localStorage.setItem(KEYS.DAILY_LIMIT, String(state.dailyLimit));
@@ -211,10 +253,36 @@ function bindEvents() {
   els.backTodayBtn.addEventListener('click', () => switchTab('today'));
   els.emptyRefreshBtn.addEventListener('click', () => refreshFromSource(false));
   els.meRefreshBtn.addEventListener('click', () => refreshFromSource(false));
-
   els.exportJsonBtn.addEventListener('click', () => exportBackupJson());
   els.resetFixtureBtn.addEventListener('click', () => resetFixtureCache());
 
+  // Capture bindings
+  els.capSegBtns.forEach(btn => btn.addEventListener('click', () => setCaptureMode(btn.dataset.capMode)));
+  els.captureTextInput.addEventListener('input', () => updateCaptureTokens());
+  els.clearTokensBtn.addEventListener('click', () => {
+    state.selectedTokenKeys.clear();
+    renderCaptureTokens();
+  });
+  els.saveSelectedBtn.addEventListener('click', () => saveSelectedCaptureTokens());
+
+  els.manualWordInput.addEventListener('input', () => {
+    updateManualSaveState();
+    window.clearTimeout(state.manualLookupTimer);
+    const w = els.manualWordInput.value.trim();
+    if (w.length >= 2 && /^[a-z][a-z\s'-]*$/i.test(w)) {
+      state.manualLookupTimer = window.setTimeout(() => void runManualLookup(), 550);
+    }
+  });
+  els.manualMeaningInput.addEventListener('input', () => updateManualSaveState());
+  els.manualSentenceInput.addEventListener('input', () => updateManualSaveState());
+  els.manualLookupBtn.addEventListener('click', () => void runManualLookup());
+  els.manualFillExampleBtn.addEventListener('click', () => void fillManualExample());
+  els.captureManualPanel.addEventListener('submit', e => {
+    e.preventDefault();
+    saveManualEntry();
+  });
+
+  // Library & Backfill
   els.librarySearch.addEventListener('input', () => {
     state.libQuery = els.librarySearch.value.trim().toLowerCase();
     renderLibrary();
@@ -226,21 +294,25 @@ function bindEvents() {
       renderLibrary();
     });
   });
+  els.backfillRunBtn.addEventListener('click', () => void runBatchBackfill());
 
+  // Word Editor Sheet
+  els.closeSheetBtn.addEventListener('click', () => closeEditorSheet());
+  els.wordEditorBackdrop.addEventListener('click', e => {
+    if (e.target === els.wordEditorBackdrop) closeEditorSheet();
+  });
+  els.sheetForm.addEventListener('submit', e => { e.preventDefault(); saveEditorSheet(); });
+  els.sheetFetchExampleBtn.addEventListener('click', () => void fetchExampleForSheet());
+  els.sheetRelookupBtn.addEventListener('click', () => void relookupForSheet());
+  els.sheetDeleteBtn.addEventListener('click', () => handleSheetDelete());
+
+  // Review Card
   els.cardFront.addEventListener('click', () => flipCard());
   els.cardFront.addEventListener('keydown', e => {
-    if (e.key === ' ' || e.key === 'Enter') {
-      e.preventDefault();
-      flipCard();
-    }
+    if (e.key === ' ' || e.key === 'Enter') { e.preventDefault(); flipCard(); }
   });
   els.flipBtn.addEventListener('click', () => flipCard());
-
-  els.quickAddContextBtn.addEventListener('click', e => {
-    e.stopPropagation();
-    openInlineEditor(true);
-  });
-
+  els.quickAddContextBtn.addEventListener('click', e => { e.stopPropagation(); openInlineEditor(true); });
   els.editContextToggle.addEventListener('click', () => {
     if (state.isEditingContext) {
       state.isEditingContext = false;
@@ -249,65 +321,42 @@ function bindEvents() {
       openInlineEditor(false);
     }
   });
-
   els.cancelContextBtn.addEventListener('click', () => {
     state.isEditingContext = false;
     els.editContextForm.hidden = true;
   });
-
-  els.editContextForm.addEventListener('submit', e => {
-    e.preventDefault();
-    saveInlineContext();
-  });
-
+  els.editContextForm.addEventListener('submit', e => { e.preventDefault(); saveInlineContext(); });
   els.gradeRow.querySelectorAll('[data-rating]').forEach(btn => {
     btn.addEventListener('click', () => gradeCurrent(Number(btn.dataset.rating)));
   });
-
   els.cardSpeakBtn.addEventListener('click', e => {
     e.stopPropagation();
     const rec = currentWordRecord();
-    if (rec) speakWord(rec.word);
+    if (rec) void speakWord(rec.word);
   });
 
   bindSwipeGestures();
 
   document.addEventListener('keydown', e => {
+    if (e.key === 'Escape' && !els.wordEditorBackdrop.hidden) {
+      closeEditorSheet();
+      return;
+    }
     if (state.view !== 'review') return;
     const tag = document.activeElement?.tagName;
     if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
-
-    if (e.key === 'Escape') {
-      switchTab('today');
-      return;
-    }
-    if (!state.isFlipped && (e.key === ' ' || e.key === 'Enter')) {
-      e.preventDefault();
-      flipCard();
-      return;
-    }
-    if (state.isFlipped && (e.key === '1' || e.key === '2' || e.key === '3')) {
-      e.preventDefault();
-      gradeCurrent(Number(e.key));
-    }
+    if (e.key === 'Escape') { switchTab('today'); return; }
+    if (!state.isFlipped && (e.key === ' ' || e.key === 'Enter')) { e.preventDefault(); flipCard(); return; }
+    if (state.isFlipped && (e.key === '1' || e.key === '2' || e.key === '3')) { e.preventDefault(); gradeCurrent(Number(e.key)); }
   });
 
-  window.addEventListener('online', () => {
-    state.isOnline = true;
-    renderSyncUI();
-    if (!FIXTURE_MODE) void flushQueue();
-  });
-
-  window.addEventListener('offline', () => {
-    state.isOnline = false;
-    renderSyncUI();
-  });
+  window.addEventListener('online', () => { state.isOnline = true; renderSyncUI(); if (!FIXTURE_MODE) void flushQueue(); });
+  window.addEventListener('offline', () => { state.isOnline = false; renderSyncUI(); });
 }
 
 function bindSwipeGestures() {
   const card = els.flashcard;
   const threshold = 88;
-
   card.addEventListener('pointerdown', e => {
     if (state.view !== 'review' || !state.isFlipped || state.isEditingContext || state.isGradingTransition) return;
     if (e.target.closest('button, input, textarea, summary, pre')) return;
@@ -318,17 +367,12 @@ function bindSwipeGestures() {
     swipeState.dx = 0;
     swipeState.lockedHorizontal = false;
   });
-
   card.addEventListener('pointermove', e => {
     if (!swipeState.active || e.pointerId !== swipeState.pointerId) return;
     const dx = e.clientX - swipeState.startX;
     const dy = e.clientY - swipeState.startY;
-
     if (!swipeState.lockedHorizontal) {
-      if (Math.abs(dy) > 12 && Math.abs(dy) > Math.abs(dx)) {
-        resetSwipe();
-        return;
-      }
+      if (Math.abs(dy) > 12 && Math.abs(dy) > Math.abs(dx)) { resetSwipe(); return; }
       if (Math.abs(dx) > 10 && Math.abs(dx) > Math.abs(dy)) {
         swipeState.lockedHorizontal = true;
         card.classList.add('dragging');
@@ -337,30 +381,22 @@ function bindSwipeGestures() {
         return;
       }
     }
-
     swipeState.dx = dx;
     const reduced = window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
     const rot = reduced ? 0 : Math.max(-9, Math.min(9, dx / 22));
     card.style.transform = reduced ? '' : `translateX(${dx}px) rotate(${rot}deg)`;
-
     const ratio = Math.min(1, Math.abs(dx) / threshold);
     els.swipeLeftHint.style.opacity = dx < -12 ? String(ratio) : '0';
     els.swipeRightHint.style.opacity = dx > 12 ? String(ratio) : '0';
     card.classList.toggle('swiping-left', dx < -24);
     card.classList.toggle('swiping-right', dx > 24);
   });
-
   const endHandler = e => {
     if (!swipeState.active || e.pointerId !== swipeState.pointerId) return;
-    const dx = swipeState.dx;
-    const rating = swipeState.lockedHorizontal ? ratingFromSwipe(dx, threshold) : null;
-    if (rating !== null) {
-      animateSwipeOutAndGrade(rating);
-    } else {
-      resetSwipe();
-    }
+    const rating = swipeState.lockedHorizontal ? ratingFromSwipe(swipeState.dx, threshold) : null;
+    if (rating !== null) animateSwipeOutAndGrade(rating);
+    else resetSwipe();
   };
-
   card.addEventListener('pointerup', endHandler);
   card.addEventListener('pointercancel', endHandler);
 }
@@ -372,13 +408,7 @@ function animateSwipeOutAndGrade(rating) {
   els.flashcard.classList.remove('dragging', 'swiping-left', 'swiping-right');
   els.swipeLeftHint.style.opacity = '0';
   els.swipeRightHint.style.opacity = '0';
-
-  if (reduced) {
-    els.flashcard.style.transform = '';
-    gradeCurrent(rating);
-    return;
-  }
-
+  if (reduced) { els.flashcard.style.transform = ''; gradeCurrent(rating); return; }
   state.isGradingTransition = true;
   els.flashcard.style.transform = '';
   els.flashcard.classList.add(rating === RATING.AGAIN ? 'exit-left' : 'exit-right');
@@ -401,45 +431,30 @@ function resetSwipe() {
 }
 
 function registerServiceWorker() {
-  if (!('serviceWorker' in navigator)) {
-    state.pwaStatus = '当前浏览器不支持 Service Worker';
-    return;
-  }
+  if (!('serviceWorker' in navigator)) { state.pwaStatus = '当前浏览器不支持 Service Worker'; return; }
   const isLocal = location.hostname === 'localhost' || location.hostname === '127.0.0.1';
-  if (location.protocol !== 'https:' && !isLocal) {
-    state.pwaStatus = '需 HTTPS 才可启用离线缓存';
-    return;
-  }
+  if (location.protocol !== 'https:' && !isLocal) { state.pwaStatus = '需 HTTPS 才可启用离线缓存'; return; }
   navigator.serviceWorker.register('./sw.js', { scope: './' })
     .then(reg => {
-      state.pwaStatus = reg.active ? '离线缓存已就绪（hv-shell-v3）' : '离线缓存安装中…';
-      if (reg.waiting) {
-        state.pwaStatus = '检测到新版本，刷新页面生效';
-      }
+      state.pwaStatus = reg.active ? '离线缓存已就绪（hv-shell-v4）' : '离线缓存安装中…';
+      if (reg.waiting) state.pwaStatus = '检测到新版本，刷新页面生效';
       renderMe();
     })
-    .catch(() => {
-      state.pwaStatus = '离线缓存注册失败';
-      renderMe();
-    });
+    .catch(() => { state.pwaStatus = '离线缓存注册失败'; renderMe(); });
 }
 
 async function bootstrap() {
   const cachedRecords = readJson(KEYS.RECORDS, []);
   const cachedSnapshot = readJson(KEYS.SNAPSHOT, null);
-
   if (cachedRecords.length) {
     state.records = cachedRecords;
     state.snapshot = buildTodaySnapshot(state.records, cachedSnapshot, {
-      dailyLimit: state.dailyLimit,
-      timeZone: STUDY_TIMEZONE,
-      rolloverHour: STUDY_ROLLOVER_HOUR,
+      dailyLimit: state.dailyLimit, timeZone: STUDY_TIMEZONE, rolloverHour: STUDY_ROLLOVER_HOUR,
     });
     persistState();
     state.view = state.snapshot.wordIds.length ? 'today' : 'empty';
     render();
   }
-
   await refreshFromSource(cachedRecords.length > 0);
 }
 
@@ -450,22 +465,16 @@ async function refreshFromSource(silent) {
       const data = await resp.json();
       if (!state.records.length) {
         const migrated = migrateRecords(data.records || [], {
-          dailyLimit: state.dailyLimit,
-          timeZone: STUDY_TIMEZONE,
-          rolloverHour: STUDY_ROLLOVER_HOUR,
+          dailyLimit: state.dailyLimit, timeZone: STUDY_TIMEZONE, rolloverHour: STUDY_ROLLOVER_HOUR,
         });
         state.records = migrated.records;
         state.snapshot = migrated.todaySnapshot;
       } else {
-        state.snapshot = buildTodaySnapshot(state.records, state.snapshot, {
-          dailyLimit: state.dailyLimit,
-        });
+        state.snapshot = buildTodaySnapshot(state.records, state.snapshot, { dailyLimit: state.dailyLimit });
       }
       persistState();
       setBanner('当前为脱敏演示数据（?fixture=1），进度仅存本地。', 'warn');
-      if (state.tab === 'today' && state.view !== 'review') {
-        state.view = state.snapshot.wordIds.length ? 'today' : 'empty';
-      }
+      if (state.tab === 'today' && state.view !== 'review') state.view = state.snapshot.wordIds.length ? 'today' : 'empty';
       render();
       void enrichTodayContexts();
     } catch (err) {
@@ -479,29 +488,20 @@ async function refreshFromSource(silent) {
     const serverRecords = await fetchRemoteRecords();
     if (!state.records.length) {
       const migrated = migrateRecords(serverRecords, {
-        dailyLimit: state.dailyLimit,
-        timeZone: STUDY_TIMEZONE,
-        rolloverHour: STUDY_ROLLOVER_HOUR,
+        dailyLimit: state.dailyLimit, timeZone: STUDY_TIMEZONE, rolloverHour: STUDY_ROLLOVER_HOUR,
       });
       state.records = migrated.records;
       state.snapshot = migrated.todaySnapshot;
     } else {
-      const reconciled = reconcileServerRecords(state.records, serverRecords, state.pendingActions, {
-        dailyLimit: state.dailyLimit,
-      });
+      const reconciled = reconcileServerRecords(state.records, serverRecords, state.pendingActions, { dailyLimit: state.dailyLimit });
       state.records = reconciled.records;
       state.snapshot = buildTodaySnapshot(state.records, state.snapshot, {
-        dailyLimit: state.dailyLimit,
-        timeZone: STUDY_TIMEZONE,
-        rolloverHour: STUDY_ROLLOVER_HOUR,
+        dailyLimit: state.dailyLimit, timeZone: STUDY_TIMEZONE, rolloverHour: STUDY_ROLLOVER_HOUR,
       });
     }
-
     persistState();
     setBanner('');
-    if (state.view === 'loading' || state.view === 'empty') {
-      state.view = state.snapshot.wordIds.length ? 'today' : 'empty';
-    }
+    if (state.view === 'loading' || state.view === 'empty') state.view = state.snapshot.wordIds.length ? 'today' : 'empty';
     render();
     void enrichTodayContexts();
     void probeBackendV2();
@@ -513,9 +513,7 @@ async function refreshFromSource(silent) {
           : `暂时无法拉取词库：${err.message}`,
         state.records.length ? 'warn' : 'error',
       );
-      if (state.records.length && state.view === 'loading') {
-        state.view = state.snapshot?.wordIds?.length ? 'today' : 'empty';
-      }
+      if (state.records.length && state.view === 'loading') state.view = state.snapshot?.wordIds?.length ? 'today' : 'empty';
       render();
     }
   }
@@ -539,16 +537,8 @@ function loadJsonp(url) {
     const cb = `hvCb_${Date.now()}_${Math.random().toString(36).slice(2)}`;
     const script = document.createElement('script');
     const sep = url.includes('?') ? '&' : '?';
-    window[cb] = payload => {
-      delete window[cb];
-      script.remove();
-      resolve(payload);
-    };
-    script.onerror = () => {
-      delete window[cb];
-      script.remove();
-      reject(new Error('JSONP load failed'));
-    };
+    window[cb] = payload => { delete window[cb]; script.remove(); resolve(payload); };
+    script.onerror = () => { delete window[cb]; script.remove(); reject(new Error('JSONP load failed')); };
     script.src = `${url}${sep}callback=${cb}`;
     document.body.appendChild(script);
   });
@@ -562,24 +552,18 @@ async function probeBackendV2() {
     state.backendV2Ready = false;
   }
   renderSyncUI();
-  if (state.backendV2Ready && state.pendingActions.length) {
-    void flushQueue();
-  }
+  if (state.backendV2Ready && state.pendingActions.length) void flushQueue();
 }
 
 async function enrichTodayContexts() {
   if (!state.snapshot?.wordIds?.length) return;
   let dirty = false;
-
   for (const id of state.snapshot.wordIds) {
     const rec = state.records.find(r => r.id === id);
-    if (!rec) continue;
-    if (rec.context_source === 'user' || rec.dataFlag === 'needs_check') continue;
+    if (!rec || rec.context_source === 'user' || rec.dataFlag === 'needs_check') continue;
     if (rec.context_sentence && rec.phonetic) continue;
-
     const info = await fetchDictionaryContext(rec.word, { cache: state.contextCache });
     if (info.source === 'error') continue;
-
     if (info.example && !rec.context_sentence) {
       rec.context_sentence = info.example;
       rec.context_source = 'dictionary';
@@ -592,12 +576,576 @@ async function enrichTodayContexts() {
       dirty = true;
     }
   }
-
   writeContextCache(state.contextCache);
   if (dirty) {
     persistState();
     if (state.view === 'review') renderReviewCard();
+    if (state.view === 'library') renderLibrary();
+    if (state.view === 'me') renderMe();
   }
+}
+
+/* ==================== STAGE 4: CAPTURE LOOP ==================== */
+function setCaptureMode(mode) {
+  state.capMode = mode;
+  els.capSegBtns.forEach(btn => {
+    const active = btn.dataset.capMode === mode;
+    btn.classList.toggle('active', active);
+    btn.setAttribute('aria-selected', String(active));
+  });
+  els.captureSentencePanel.hidden = mode !== 'sentence';
+  els.captureManualPanel.hidden = mode !== 'manual';
+  setInlineFeedback(els.captureFeedback, '');
+  setInlineFeedback(els.manualFeedback, '');
+}
+
+function updateCaptureTokens() {
+  const text = els.captureTextInput.value;
+  if (!text.trim()) {
+    state.captureTokens = [];
+    state.selectedTokenKeys.clear();
+    els.captureTokensWrap.hidden = true;
+    renderCaptureTokens();
+    return;
+  }
+  const existingWords = state.records.map(r => r.word);
+  const knownPhrases = existingWords.filter(w => /\s/.test(w));
+  const rawTokens = tokenizeContextSentence(text, existingWords, knownPhrases);
+
+  // Deduplicate by lemma while keeping first char span for exact sentence extraction
+  const seen = new Set();
+  state.captureTokens = [];
+  for (const tok of rawTokens) {
+    if (seen.has(tok.lemma)) continue;
+    seen.add(tok.lemma);
+    state.captureTokens.push({
+      ...tok,
+      key: tok.lemma,
+      sentence: extractContainingSentence(text, tok.start, tok.end),
+    });
+  }
+  const validKeys = new Set(state.captureTokens.map(t => t.key));
+  for (const k of [...state.selectedTokenKeys]) {
+    if (!validKeys.has(k)) state.selectedTokenKeys.delete(k);
+  }
+  els.captureTokensWrap.hidden = state.captureTokens.length === 0;
+  renderCaptureTokens();
+}
+
+function renderCaptureTokens() {
+  els.captureTokenArea.innerHTML = '';
+  for (const tok of state.captureTokens) {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'tok-chip';
+    if (tok.alreadySaved) btn.classList.add('saved');
+    if (tok.isPhrase || tok.isHyphenated) btn.classList.add('phrase');
+    if (state.selectedTokenKeys.has(tok.key)) btn.classList.add('selected');
+    btn.textContent = tok.alreadySaved ? `${tok.text} ✓` : tok.text;
+    btn.title = tok.alreadySaved ? '已在词库：点选用此原句更新语境' : `例句：${tok.sentence}`;
+    btn.addEventListener('click', () => {
+      if (state.selectedTokenKeys.has(tok.key)) state.selectedTokenKeys.delete(tok.key);
+      else state.selectedTokenKeys.add(tok.key);
+      renderCaptureTokens();
+    });
+    els.captureTokenArea.appendChild(btn);
+  }
+  const count = state.selectedTokenKeys.size;
+  els.saveSelectedBtn.disabled = count === 0;
+  els.saveSelectedBtn.textContent = `连同原句保存（${count}）`;
+}
+
+async function saveSelectedCaptureTokens() {
+  const chosen = state.captureTokens.filter(t => state.selectedTokenKeys.has(t.key));
+  if (!chosen.length) return;
+  const sourceRef = els.captureSourceInput.value.trim();
+  const now = new Date();
+  const nowIso = now.toISOString();
+  const todayKey = getStudyDayKey(now, { timeZone: STUDY_TIMEZONE, rolloverHour: STUDY_ROLLOVER_HOUR });
+
+  els.saveSelectedBtn.disabled = true;
+  els.saveSelectedBtn.textContent = '正在查词并保存…';
+  let added = 0;
+  let updated = 0;
+
+  for (const tok of chosen) {
+    const existing = findByLemmaOrWord(tok.text);
+    const details = await lookupWordDetails(tok.text, { cache: state.contextCache });
+    const actionId = createActionId('cap');
+
+    if (existing) {
+      // Upgrade existing record with real user original sentence & source!
+      existing.context_sentence = tok.sentence;
+      existing.context_source = 'user';
+      if (sourceRef) existing.source_ref = sourceRef;
+      if (!existing.short_meaning && details.short_meaning) existing.short_meaning = details.short_meaning;
+      if (!existing.phonetic && details.phonetic) existing.phonetic = details.phonetic;
+      if (!existing.pos && details.pos) existing.pos = details.pos;
+      existing.metaRev = Number(existing.metaRev || 1) + 1;
+      existing.updated_at = nowIso;
+      existing.lastActionIds = [...(existing.lastActionIds || []), actionId].slice(-20);
+      existing.meta_json = serializeMetaWithCap(extractMetaSlice(existing)).json;
+      queueMutation(actionId, 'patch_meta', existing);
+      updated += 1;
+    } else {
+      const rec = buildNewUserRecord({
+        word: tok.text.toLowerCase(),
+        short_meaning: details.short_meaning || '',
+        pos: details.pos || '',
+        phonetic: details.phonetic || '',
+        translation: details.translation || details.short_meaning || '',
+        service: details.service,
+        context_sentence: tok.sentence,
+        context_source: 'user',
+        source_ref: sourceRef,
+        todayKey,
+        nowIso,
+        actionId,
+      });
+      state.records.unshift(rec);
+      queueMutation(actionId, 'upsert', rec);
+      added += 1;
+    }
+  }
+
+  writeContextCache(state.contextCache);
+  persistState();
+  state.selectedTokenKeys.clear();
+  els.captureTextInput.value = '';
+  updateCaptureTokens();
+  setInlineFeedback(
+    els.captureFeedback,
+    `已保存：新增 ${added} 词，更新原句 ${updated} 词（全部携带原句）。`,
+    'ok',
+  );
+  renderSyncUI();
+}
+
+async function runManualLookup() {
+  const word = els.manualWordInput.value.trim();
+  if (!word) {
+    setInlineFeedback(els.manualFeedback, '请先输入单词或短语。', 'bad');
+    return;
+  }
+  const seq = ++state.manualLookupSeq;
+  els.manualLookupBtn.disabled = true;
+  setInlineFeedback(els.manualFeedback, '查词中…', '');
+  try {
+    const res = await lookupWordDetails(word, { cache: state.contextCache });
+    if (seq !== state.manualLookupSeq) return; // Prevents V1 race condition!
+    writeContextCache(state.contextCache);
+    state.manualMeta = res;
+    if (res.short_meaning) els.manualMeaningInput.value = res.short_meaning;
+    if (res.translation && !els.manualFullInput.value.trim()) els.manualFullInput.value = res.translation;
+    if (!els.manualSentenceInput.value.trim() && res.example) {
+      els.manualSentenceInput.value = res.example;
+      els.manualSentenceInput.dataset.source = 'dictionary';
+    }
+    setInlineFeedback(
+      els.manualFeedback,
+      res.example ? '已匹配释义与真实词典例句。' : '已查到释义；建议补一句阅读原句。',
+      res.example ? 'ok' : 'warn',
+    );
+  } catch {
+    if (seq === state.manualLookupSeq) setInlineFeedback(els.manualFeedback, '查词失败，可手动填写保存。', 'bad');
+  } finally {
+    if (seq === state.manualLookupSeq) {
+      els.manualLookupBtn.disabled = false;
+      updateManualSaveState();
+    }
+  }
+}
+
+async function fillManualExample() {
+  const word = els.manualWordInput.value.trim();
+  if (!word) { setInlineFeedback(els.manualFeedback, '请先输入单词。', 'bad'); return; }
+  els.manualFillExampleBtn.disabled = true;
+  const ctx = await fetchDictionaryContext(word, { cache: state.contextCache });
+  writeContextCache(state.contextCache);
+  els.manualFillExampleBtn.disabled = false;
+  if (ctx.example) {
+    els.manualSentenceInput.value = ctx.example;
+    els.manualSentenceInput.dataset.source = 'dictionary';
+    setInlineFeedback(els.manualFeedback, `已填入真实词典例句（${ctx.provider}）。`, 'ok');
+  } else {
+    setInlineFeedback(els.manualFeedback, '词典暂无该词例句，请粘贴你的阅读原句。', 'warn');
+  }
+}
+
+function updateManualSaveState() {
+  els.manualSaveBtn.disabled = !(els.manualWordInput.value.trim() && els.manualMeaningInput.value.trim());
+}
+
+function saveManualEntry() {
+  const word = els.manualWordInput.value.trim().replace(/\s+/g, ' ');
+  const shortMeaning = els.manualMeaningInput.value.trim();
+  const sentence = els.manualSentenceInput.value.trim();
+  const sourceRef = els.manualSourceInput.value.trim();
+  const fullText = els.manualFullInput.value.trim() || shortMeaning;
+  if (!word || !shortMeaning) return;
+
+  const now = new Date();
+  const nowIso = now.toISOString();
+  const todayKey = getStudyDayKey(now, { timeZone: STUDY_TIMEZONE, rolloverHour: STUDY_ROLLOVER_HOUR });
+  const existing = findByLemmaOrWord(word);
+  const ctxSource = sentence
+    ? (els.manualSentenceInput.dataset.source === 'dictionary' && sentence === state.manualMeta?.example ? 'dictionary' : 'user')
+    : 'placeholder';
+  const actionId = createActionId('man');
+
+  if (existing) {
+    existing.short_meaning = shortMeaning;
+    existing.translation = fullText;
+    if (sentence) { existing.context_sentence = sentence; existing.context_source = ctxSource; }
+    if (sourceRef) existing.source_ref = sourceRef;
+    existing.dataFlag = '';
+    existing.metaRev = Number(existing.metaRev || 1) + 1;
+    existing.updated_at = nowIso;
+    existing.lastActionIds = [...(existing.lastActionIds || []), actionId].slice(-20);
+    existing.meta_json = serializeMetaWithCap(extractMetaSlice(existing)).json;
+    queueMutation(actionId, 'patch_meta', existing);
+  } else {
+    const rec = buildNewUserRecord({
+      word,
+      short_meaning: shortMeaning,
+      pos: state.manualMeta?.pos || '',
+      phonetic: state.manualMeta?.phonetic || '',
+      translation: fullText,
+      service: state.manualMeta?.service || 'Manual entry',
+      context_sentence: sentence,
+      context_source: ctxSource,
+      source_ref: sourceRef,
+      todayKey,
+      nowIso,
+      actionId,
+    });
+    state.records.unshift(rec);
+    queueMutation(actionId, 'upsert', rec);
+  }
+
+  persistState();
+  els.manualWordInput.value = '';
+  els.manualMeaningInput.value = '';
+  els.manualSentenceInput.value = '';
+  delete els.manualSentenceInput.dataset.source;
+  els.manualSourceInput.value = '';
+  els.manualFullInput.value = '';
+  state.manualMeta = {};
+  updateManualSaveState();
+
+  setInlineFeedback(
+    els.manualFeedback,
+    sentence ? `已保存「${word}」（含语境句）。` : `已保存「${word}」（建议下次顺手补一句原句）。`,
+    sentence ? 'ok' : 'warn',
+  );
+  renderSyncUI();
+}
+
+function buildNewUserRecord(opts) {
+  const meta = {
+    schemaVersion: SCHEMA_VERSION,
+    metaRev: 1,
+    updated_at: opts.nowIso,
+    srsState: 'new',
+    due_at: dayKeyToDueIso(opts.todayKey, 0),
+    interval: 0,
+    stability: 0,
+    difficulty: 5.0,
+    reps: 0,
+    lapses: 0,
+    short_meaning: opts.short_meaning,
+    pos: opts.pos || '',
+    phonetic: opts.phonetic || '',
+    collocations: [],
+    context_sentence: opts.context_sentence || '',
+    context_source: opts.context_source || 'placeholder',
+    source_ref: opts.source_ref || '',
+    note: '',
+    dataFlag: '',
+    legacy_created_at: '',
+    review_log: [],
+    lastActionIds: [opts.actionId],
+  };
+  return {
+    id: (typeof crypto?.randomUUID === 'function') ? crypto.randomUUID() : `w-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+    word: opts.word,
+    translation: opts.translation,
+    service: opts.service || 'Manual entry',
+    source: 'Vocabulary web',
+    fromLanguage: 'en',
+    toLanguage: 'zh-CN',
+    createdAt: opts.nowIso,
+    lastReviewedAt: '',
+    reviewCount: 0,
+    status: 'learning',
+    ...meta,
+    meta_json: serializeMetaWithCap(meta).json,
+  };
+}
+
+function findByLemmaOrWord(word) {
+  const lower = String(word || '').trim().toLowerCase();
+  const lemma = lemmatizeWord(lower);
+  return state.records.find(r => {
+    const rw = String(r.word || '').trim().toLowerCase();
+    return rw === lower || lemmatizeWord(rw) === lemma;
+  }) || null;
+}
+
+/* ==================== STAGE 4: LIBRARY & EDITOR ==================== */
+function renderLibrary() {
+  const missingRecords = state.records.filter(r => !String(r.context_sentence || '').trim());
+  const withCtx = state.records.length - missingRecords.length;
+  const pct = state.records.length ? Math.round((withCtx / state.records.length) * 100) : 0;
+
+  els.backfillCard.hidden = missingRecords.length === 0 && !state.isBackfilling;
+  if (!state.isBackfilling) {
+    els.backfillTitle.textContent = `语境覆盖率 ${pct}%（${withCtx} / ${state.records.length}）`;
+    els.backfillSub.textContent = `还有 ${missingRecords.length} 个词缺语境句，可一键拉取真实例句`;
+    els.backfillRunBtn.disabled = false;
+    els.backfillRunBtn.textContent = '补齐例句';
+  }
+
+  const filtered = state.records.filter(rec => {
+    const hasCtx = Boolean(String(rec.context_sentence || '').trim());
+    const matchFilter = (
+      state.libFilter === 'all'
+      || (state.libFilter === 'missing_context' && !hasCtx)
+      || (state.libFilter === 'learning' && rec.srsState !== 'mastered_check')
+      || (state.libFilter === 'mastered_check' && rec.srsState === 'mastered_check')
+      || (state.libFilter === 'needs_check' && rec.dataFlag === 'needs_check')
+    );
+    if (!matchFilter) return false;
+    if (!state.libQuery) return true;
+    const hay = `${rec.word} ${rec.short_meaning} ${rec.translation} ${rec.context_sentence} ${rec.source_ref || ''} ${rec.note || ''}`.toLowerCase();
+    return hay.includes(state.libQuery);
+  });
+
+  els.libraryTotalCount.textContent = String(filtered.length);
+  if (!filtered.length) {
+    els.libraryList.innerHTML = '<div class="lib-empty">没有匹配的词条。</div>';
+    return;
+  }
+
+  els.libraryList.innerHTML = filtered.map(rec => {
+    const hasCtx = Boolean(String(rec.context_sentence || '').trim());
+    const tagClass = rec.dataFlag === 'needs_check' ? 'needs_check' : rec.srsState;
+    const tagText = rec.dataFlag === 'needs_check'
+      ? '待核对'
+      : rec.srsState === 'mastered_check' ? '长间隔' : rec.srsState === 'new' ? '新词' : '复习中';
+    const fallbackLine = String(rec.translation || '').split('\n').find(l => l.trim() && !/^Pronunciation:/i.test(l.trim())) || '';
+    return `
+      <button class="lib-item" type="button" data-word-id="${escapeAttr(rec.id)}">
+        <span class="lib-main">
+          <span class="lib-title-line">
+            <i class="lib-ctx-dot ${hasCtx ? '' : 'missing'}" title="${hasCtx ? '已有语境句' : '缺语境句'}"></i>
+            <strong>${escapeHtml(rec.word)}</strong>
+          </span>
+          <small>${escapeHtml(rec.short_meaning || fallbackLine)}</small>
+        </span>
+        <span class="lib-tag ${tagClass}">${tagText}</span>
+      </button>
+    `;
+  }).join('');
+
+  els.libraryList.querySelectorAll('[data-word-id]').forEach(btn => {
+    btn.addEventListener('click', () => openEditorSheet(btn.dataset.wordId));
+  });
+}
+
+async function runBatchBackfill() {
+  if (state.isBackfilling) return;
+  const targets = state.records.filter(r => !String(r.context_sentence || '').trim() && r.dataFlag !== 'needs_check');
+  if (!targets.length) return;
+
+  state.isBackfilling = true;
+  els.backfillRunBtn.disabled = true;
+  els.backfillRunBtn.textContent = '补齐中…';
+  let added = 0;
+
+  for (let i = 0; i < targets.length; i += 2) {
+    const chunk = targets.slice(i, i + 2);
+    const results = await Promise.all(chunk.map(r => fetchDictionaryContext(r.word, { cache: state.contextCache })));
+    results.forEach((info, idx) => {
+      const rec = chunk[idx];
+      if (info.example) {
+        rec.context_sentence = info.example;
+        rec.context_source = 'dictionary';
+        if (info.phonetic && !rec.phonetic) rec.phonetic = info.phonetic;
+        rec.metaRev = Number(rec.metaRev || 1) + 1;
+        rec.updated_at = new Date().toISOString();
+        rec.meta_json = serializeMetaWithCap(extractMetaSlice(rec)).json;
+        added += 1;
+      }
+    });
+    const checked = Math.min(targets.length, i + chunk.length);
+    els.backfillSub.textContent = `已检查 ${checked} / ${targets.length} · 已补齐 ${added} 句`;
+    if (i + 2 < targets.length) {
+      await new Promise(resolve => setTimeout(resolve, 200));
+    }
+  }
+
+  writeContextCache(state.contextCache);
+  persistState();
+  state.isBackfilling = false;
+  renderLibrary();
+  renderMe();
+  setBanner(`批量补齐完成：新增 ${added} 句真实例句。`, 'warn');
+  render();
+}
+
+function openEditorSheet(wordId) {
+  const rec = state.records.find(r => r.id === wordId);
+  if (!rec) return;
+  state.editingWordId = wordId;
+  state.deleteConfirmArmed = false;
+
+  els.sheetWordTitle.textContent = rec.word;
+  const dueShort = rec.due_at ? getStudyDayKey(rec.due_at) : '—';
+  els.sheetWordMeta.textContent = [
+    rec.phonetic,
+    rec.pos,
+    `间隔 ${rec.interval || 0} 天`,
+    `下次 ${dueShort}`,
+    `复习 ${rec.reps || 0} 次`,
+  ].filter(Boolean).join(' · ');
+
+  els.sheetMeaningInput.value = rec.short_meaning || '';
+  els.sheetSentenceInput.value = rec.context_sentence || '';
+  els.sheetSentenceInput.dataset.source = rec.context_source || 'placeholder';
+  els.sheetCollocationsInput.value = Array.isArray(rec.collocations) ? rec.collocations.join('\n') : '';
+  els.sheetSourceInput.value = rec.source_ref || '';
+  els.sheetNoteInput.value = rec.note || '';
+  els.sheetFullTranslation.textContent = rec.translation || '无原文记录。';
+  els.sheetDeleteBtn.textContent = '删除';
+  setInlineFeedback(els.sheetFeedback, rec.dataFlag === 'needs_check' ? '该词释义疑似错位，可点“重新查词核对”。' : '', rec.dataFlag === 'needs_check' ? 'warn' : '');
+
+  els.wordEditorBackdrop.hidden = false;
+  els.sheetSentenceInput.focus();
+}
+
+function closeEditorSheet() {
+  state.editingWordId = '';
+  state.deleteConfirmArmed = false;
+  els.wordEditorBackdrop.hidden = true;
+}
+
+function saveEditorSheet() {
+  const rec = state.records.find(r => r.id === state.editingWordId);
+  if (!rec) return;
+
+  const sentence = els.sheetSentenceInput.value.trim();
+  const prevSentence = rec.context_sentence || '';
+  const actionId = createActionId('edt');
+
+  rec.short_meaning = els.sheetMeaningInput.value.trim();
+  rec.context_sentence = sentence;
+  if (!sentence) {
+    rec.context_source = 'placeholder';
+  } else if (sentence !== prevSentence && els.sheetSentenceInput.dataset.source !== 'dictionary') {
+    rec.context_source = 'user';
+  } else if (els.sheetSentenceInput.dataset.source === 'dictionary') {
+    rec.context_source = 'dictionary';
+  }
+  rec.collocations = els.sheetCollocationsInput.value.split('\n').map(s => s.trim()).filter(Boolean).slice(0, 6);
+  rec.source_ref = els.sheetSourceInput.value.trim();
+  rec.note = els.sheetNoteInput.value.trim();
+  rec.metaRev = Number(rec.metaRev || 1) + 1;
+  rec.updated_at = new Date().toISOString();
+  rec.lastActionIds = [...(rec.lastActionIds || []), actionId].slice(-20);
+  rec.meta_json = serializeMetaWithCap(extractMetaSlice(rec)).json;
+
+  queueMutation(actionId, 'patch_meta', rec);
+  persistState();
+  closeEditorSheet();
+  render();
+}
+
+async function fetchExampleForSheet() {
+  const rec = state.records.find(r => r.id === state.editingWordId);
+  if (!rec) return;
+  els.sheetFetchExampleBtn.disabled = true;
+  const info = await fetchDictionaryContext(rec.word, { cache: state.contextCache });
+  writeContextCache(state.contextCache);
+  els.sheetFetchExampleBtn.disabled = false;
+  if (info.example) {
+    els.sheetSentenceInput.value = info.example;
+    els.sheetSentenceInput.dataset.source = 'dictionary';
+    setInlineFeedback(els.sheetFeedback, `已填入真实词典例句（${info.provider}），记得保存。`, 'ok');
+  } else {
+    setInlineFeedback(els.sheetFeedback, '词典暂无该词例句，请手动粘贴阅读原句。', 'warn');
+  }
+}
+
+async function relookupForSheet() {
+  const rec = state.records.find(r => r.id === state.editingWordId);
+  if (!rec) return;
+  els.sheetRelookupBtn.disabled = true;
+  setInlineFeedback(els.sheetFeedback, '重新查词中…', '');
+  const details = await lookupWordDetails(rec.word, { cache: state.contextCache });
+  writeContextCache(state.contextCache);
+  els.sheetRelookupBtn.disabled = false;
+
+  if (details.short_meaning) els.sheetMeaningInput.value = details.short_meaning;
+  if (details.example && !els.sheetSentenceInput.value.trim()) {
+    els.sheetSentenceInput.value = details.example;
+    els.sheetSentenceInput.dataset.source = 'dictionary';
+  }
+  if (details.translation) {
+    rec.translation = details.translation;
+    rec.dataFlag = '';
+    els.sheetFullTranslation.textContent = details.translation;
+  }
+  if (details.phonetic) rec.phonetic = details.phonetic;
+  if (details.pos) rec.pos = details.pos;
+  setInlineFeedback(els.sheetFeedback, '已更新释义，请核对后点击“保存修改”。', 'ok');
+}
+
+function handleSheetDelete() {
+  const rec = state.records.find(r => r.id === state.editingWordId);
+  if (!rec) return;
+  if (!state.deleteConfirmArmed) {
+    state.deleteConfirmArmed = true;
+    els.sheetDeleteBtn.textContent = '确认删除';
+    setInlineFeedback(els.sheetFeedback, `再点一次“确认删除”将移除「${rec.word}」。`, 'bad');
+    return;
+  }
+  const actionId = createActionId('del');
+  state.records = state.records.filter(r => r.id !== rec.id);
+  if (state.snapshot) {
+    state.snapshot.wordIds = state.snapshot.wordIds.filter(id => id !== rec.id);
+    state.snapshot.completedIds = state.snapshot.completedIds.filter(id => id !== rec.id);
+  }
+  queueMutation(actionId, 'delete', rec);
+  persistState();
+  closeEditorSheet();
+  render();
+}
+
+/* ==================== SHARED HELPERS ==================== */
+function queueMutation(actionId, action, rec) {
+  if (FIXTURE_MODE) return;
+  const payload = { action_id: actionId, action, id: rec.id, word: rec.word };
+  if (action === 'review') {
+    payload.status = rec.status;
+    payload.lastReviewedAt = rec.lastReviewedAt;
+    payload.meta_json = rec.meta_json;
+  } else if (action === 'patch_meta') {
+    payload.meta_json = rec.meta_json;
+  } else if (action === 'upsert') {
+    Object.assign(payload, {
+      translation: rec.translation,
+      service: rec.service,
+      source: rec.source,
+      fromLanguage: rec.fromLanguage,
+      toLanguage: rec.toLanguage,
+      createdAt: rec.createdAt,
+      status: rec.status,
+      meta_json: rec.meta_json,
+    });
+  }
+  state.pendingActions = enqueuePendingAction(state.pendingActions, payload);
+  void flushQueue();
 }
 
 function switchTab(tab) {
@@ -606,22 +1154,13 @@ function switchTab(tab) {
   state.tab = tab;
   state.isFlipped = false;
   state.isEditingContext = false;
-
-  if (tab === 'today') {
-    state.view = state.snapshot?.wordIds?.length ? 'today' : 'empty';
-  } else {
-    state.view = tab;
-  }
+  if (tab === 'today') state.view = state.snapshot?.wordIds?.length ? 'today' : 'empty';
+  else state.view = tab;
   render();
 }
 
 function startSession() {
-  const remaining = remainingWordIds();
-  if (!remaining.length) {
-    state.view = 'complete';
-    render();
-    return;
-  }
+  if (!remainingWordIds().length) { state.view = 'complete'; render(); return; }
   state.tab = 'today';
   state.isFlipped = false;
   state.isEditingContext = false;
@@ -639,12 +1178,11 @@ function flipCard() {
 function openInlineEditor(flipFirst) {
   const rec = currentWordRecord();
   if (!rec) return;
-  if (flipFirst && !state.isFlipped) {
-    state.isFlipped = true;
-  }
+  if (flipFirst && !state.isFlipped) state.isFlipped = true;
   state.isEditingContext = true;
   renderReviewCard();
   els.editSentenceInput.value = rec.context_sentence || '';
+  els.editSourceInput.value = rec.source_ref || '';
   els.editNoteInput.value = rec.note || '';
   els.editContextForm.hidden = false;
   els.editSentenceInput.focus();
@@ -653,58 +1191,37 @@ function openInlineEditor(flipFirst) {
 function gradeCurrent(rating) {
   const rec = currentWordRecord();
   if (!rec || !state.isFlipped) return;
-
   const now = new Date();
-  const next = computeNextSrs(rec, rating, now, {
-    timeZone: STUDY_TIMEZONE,
-    rolloverHour: STUDY_ROLLOVER_HOUR,
-  });
+  const next = computeNextSrs(rec, rating, now, { timeZone: STUDY_TIMEZONE, rolloverHour: STUDY_ROLLOVER_HOUR });
   const actionId = createActionId('rev');
 
-  rec.srsState = next.srsState;
-  rec.status = next.status;
-  rec.due_at = next.due_at;
-  rec.interval = next.interval;
-  rec.stability = next.stability;
-  rec.difficulty = next.difficulty;
-  rec.reps = next.reps;
-  rec.lapses = next.lapses;
-  rec.review_log = next.review_log;
-  rec.lastReviewedAt = now.toISOString();
-  rec.reviewCount = Number(rec.reviewCount || 0) + 1;
-  rec.metaRev = Number(rec.metaRev || 1) + 1;
-  rec.updated_at = now.toISOString();
-  rec.lastActionIds = [...(rec.lastActionIds || []), actionId].slice(-20);
+  Object.assign(rec, {
+    srsState: next.srsState,
+    status: next.status,
+    due_at: next.due_at,
+    interval: next.interval,
+    stability: next.stability,
+    difficulty: next.difficulty,
+    reps: next.reps,
+    lapses: next.lapses,
+    review_log: next.review_log,
+    lastReviewedAt: now.toISOString(),
+    reviewCount: Number(rec.reviewCount || 0) + 1,
+    metaRev: Number(rec.metaRev || 1) + 1,
+    updated_at: now.toISOString(),
+    lastActionIds: [...(rec.lastActionIds || []), actionId].slice(-20),
+  });
   rec.meta_json = serializeMetaWithCap(extractMetaSlice(rec)).json;
 
-  if (!state.snapshot.completedIds.includes(rec.id)) {
-    state.snapshot.completedIds.push(rec.id);
-  }
-  if (rating === RATING.AGAIN && !state.snapshot.lapsedIds.includes(rec.id)) {
-    state.snapshot.lapsedIds.push(rec.id);
-  }
-
-  if (!FIXTURE_MODE) {
-    state.pendingActions = enqueuePendingAction(state.pendingActions, {
-      action_id: actionId,
-      action: 'review',
-      id: rec.id,
-      word: rec.word,
-      status: rec.status,
-      lastReviewedAt: rec.lastReviewedAt,
-      meta_json: rec.meta_json,
-    });
-    void flushQueue();
-  }
+  if (!state.snapshot.completedIds.includes(rec.id)) state.snapshot.completedIds.push(rec.id);
+  if (rating === RATING.AGAIN && !state.snapshot.lapsedIds.includes(rec.id)) state.snapshot.lapsedIds.push(rec.id);
+  queueMutation(actionId, 'review', rec);
 
   state.isFlipped = false;
   state.isEditingContext = false;
   resetSwipe();
   persistState();
-
-  if (!remainingWordIds().length) {
-    state.view = 'complete';
-  }
+  if (!remainingWordIds().length) state.view = 'complete';
   render();
 }
 
@@ -712,29 +1229,20 @@ function saveInlineContext() {
   const rec = currentWordRecord();
   if (!rec) return;
   const sentence = els.editSentenceInput.value.trim();
+  const sourceRef = els.editSourceInput.value.trim();
   const note = els.editNoteInput.value.trim();
-  const nowIso = new Date().toISOString();
   const actionId = createActionId('ctx');
 
   rec.context_sentence = sentence;
   rec.context_source = sentence ? 'user' : 'placeholder';
+  rec.source_ref = sourceRef;
   rec.note = note;
   rec.metaRev = Number(rec.metaRev || 1) + 1;
-  rec.updated_at = nowIso;
+  rec.updated_at = new Date().toISOString();
   rec.lastActionIds = [...(rec.lastActionIds || []), actionId].slice(-20);
   rec.meta_json = serializeMetaWithCap(extractMetaSlice(rec)).json;
 
-  if (!FIXTURE_MODE) {
-    state.pendingActions = enqueuePendingAction(state.pendingActions, {
-      action_id: actionId,
-      action: 'patch_meta',
-      id: rec.id,
-      word: rec.word,
-      meta_json: rec.meta_json,
-    });
-    void flushQueue();
-  }
-
+  queueMutation(actionId, 'patch_meta', rec);
   state.isEditingContext = false;
   els.editContextForm.hidden = true;
   persistState();
@@ -750,7 +1258,6 @@ function addExtraBacklogWords(count) {
     .filter(r => !inSnapshot.has(r.id) && isDueOnDay(r, dayKey, { timeZone: STUDY_TIMEZONE, rolloverHour: STUDY_ROLLOVER_HOUR }))
     .sort((a, b) => compareDuePriority(a, b, dayKey, { timeZone: STUDY_TIMEZONE, rolloverHour: STUDY_ROLLOVER_HOUR }))
     .slice(0, count);
-
   if (!extras.length) return;
   state.snapshot.wordIds.push(...extras.map(r => r.id));
   state.snapshot.extraAddedCount = Number(state.snapshot.extraAddedCount || 0) + extras.length;
@@ -764,23 +1271,18 @@ async function flushQueue() {
     renderSyncUI();
     return;
   }
-
   state.isSyncing = true;
   renderSyncUI();
   const batch = state.pendingActions.slice(0, 10);
-
   try {
     const res = await postGasAction(API_URL, { action: 'batch', items: batch });
     if (res?.ok && Array.isArray(res.results)) {
-      const ackIds = res.results
-        .filter(item => item?.ok || item?.duplicate)
-        .map(item => item.action_id)
-        .filter(Boolean);
+      const ackIds = res.results.filter(item => item?.ok || item?.duplicate).map(item => item.action_id).filter(Boolean);
       state.pendingActions = ackPendingActions(state.pendingActions, ackIds);
       persistState();
     }
   } catch {
-    // Keep offline queue untouched for retry on reconnect
+    // Retry on next online event
   } finally {
     state.isSyncing = false;
     renderSyncUI();
@@ -825,18 +1327,14 @@ function remainingWordIds() {
 
 function currentWordRecord() {
   const nextId = remainingWordIds()[0];
-  if (!nextId) return null;
-  return state.records.find(r => r.id === nextId) || null;
+  return nextId ? (state.records.find(r => r.id === nextId) || null) : null;
 }
 
 function availableBacklogCount() {
   if (!state.snapshot) return 0;
   const dayKey = getStudyDayKey(new Date(), { timeZone: STUDY_TIMEZONE, rolloverHour: STUDY_ROLLOVER_HOUR });
   const inSnapshot = new Set(state.snapshot.wordIds);
-  return state.records.filter(r => (
-    !inSnapshot.has(r.id)
-    && isDueOnDay(r, dayKey, { timeZone: STUDY_TIMEZONE, rolloverHour: STUDY_ROLLOVER_HOUR })
-  )).length;
+  return state.records.filter(r => !inSnapshot.has(r.id) && isDueOnDay(r, dayKey, { timeZone: STUDY_TIMEZONE, rolloverHour: STUDY_ROLLOVER_HOUR })).length;
 }
 
 function render() {
@@ -856,11 +1354,8 @@ function render() {
   els.navTabs.forEach(btn => {
     const active = btn.dataset.tab === state.tab;
     btn.classList.toggle('active', active);
-    if (active) {
-      btn.setAttribute('aria-current', 'page');
-    } else {
-      btn.removeAttribute('aria-current');
-    }
+    if (active) btn.setAttribute('aria-current', 'page');
+    else btn.removeAttribute('aria-current');
   });
 
   renderSyncUI();
@@ -871,6 +1366,7 @@ function render() {
   if (state.view === 'today') renderToday();
   if (state.view === 'review') renderReviewCard();
   if (state.view === 'complete') renderComplete();
+  if (state.view === 'capture') renderCaptureTokens();
   if (state.view === 'library') renderLibrary();
   if (state.view === 'me') renderMe();
   if (state.view === 'empty') {
@@ -890,7 +1386,6 @@ function renderToday() {
 
   els.studyDayLabel.textContent = `${snap.dayKey} · 伦敦学习日`;
   els.streakChip.textContent = `连续 ${streak} 天`;
-
   if (remaining === 0 && totalToday > 0) {
     els.todayHeading.textContent = '今日已完成';
     els.todaySubtitle.textContent = `已完成 ${doneToday} 个词 · 明天再见`;
@@ -914,11 +1409,7 @@ function renderToday() {
 
 function renderReviewCard() {
   const rec = currentWordRecord();
-  if (!rec) {
-    state.view = 'complete';
-    render();
-    return;
-  }
+  if (!rec) { state.view = 'complete'; render(); return; }
 
   const total = state.snapshot.wordIds.length;
   const currentNum = Math.min(total, state.snapshot.completedIds.length + 1);
@@ -930,7 +1421,6 @@ function renderReviewCard() {
   els.reviewProgressBar.setAttribute('aria-valuemax', String(total));
   els.reviewProgressBar.setAttribute('aria-valuenow', String(currentNum));
 
-  // Quiet empty-context behavior: show badge only when sentence exists; otherwise subtle "+ 补原句"
   if (hasSentence) {
     els.contextBadge.hidden = false;
     els.contextBadge.textContent = rec.context_source === 'user' ? '原句' : '词典例句';
@@ -960,7 +1450,6 @@ function renderReviewCard() {
     return;
   }
 
-  // Back
   els.backWord.textContent = rec.word;
   els.backPhoneticPos.textContent = [rec.phonetic, rec.pos].filter(Boolean).join(' · ');
   els.backShortMeaning.textContent = rec.short_meaning || '展开下方查看详细释义';
@@ -982,6 +1471,13 @@ function renderReviewCard() {
     els.backContextText.textContent = '';
   }
 
+  if (rec.source_ref) {
+    els.backSourceRef.hidden = false;
+    els.backSourceRef.textContent = `来源：${rec.source_ref}`;
+  } else {
+    els.backSourceRef.hidden = true;
+  }
+
   if (rec.note) {
     els.backNoteText.hidden = false;
     els.backNoteText.textContent = `备注：${rec.note}`;
@@ -993,10 +1489,7 @@ function renderReviewCard() {
   els.fullDetailBox.open = false;
   els.fullTranslation.textContent = rec.translation || '无详细释义记录。';
 
-  const previews = previewIntervals(rec, new Date(), {
-    timeZone: STUDY_TIMEZONE,
-    rolloverHour: STUDY_ROLLOVER_HOUR,
-  });
+  const previews = previewIntervals(rec, new Date(), { timeZone: STUDY_TIMEZONE, rolloverHour: STUDY_ROLLOVER_HOUR });
   els.intAgain.textContent = previews[RATING.AGAIN];
   els.intHard.textContent = previews[RATING.HARD];
   els.intGood.textContent = previews[RATING.GOOD];
@@ -1016,60 +1509,20 @@ function renderComplete() {
   els.completeSub.textContent = next
     ? `下次见面：${next.label} ${next.count} 词（每日上限 ${state.dailyLimit} 词分摊）`
     : '今日队列已清空。';
-
   els.completeExtraBtn.hidden = extraAvail === 0;
   els.completeExtraBtn.textContent = `再加 ${Math.min(5, extraAvail)} 个积压词`;
-}
-
-function renderLibrary() {
-  const filtered = state.records.filter(rec => {
-    const matchFilter = (
-      state.libFilter === 'all'
-      || (state.libFilter === 'learning' && rec.srsState !== 'mastered_check')
-      || (state.libFilter === 'mastered_check' && rec.srsState === 'mastered_check')
-      || (state.libFilter === 'needs_check' && rec.dataFlag === 'needs_check')
-    );
-    if (!matchFilter) return false;
-    if (!state.libQuery) return true;
-    const hay = `${rec.word} ${rec.short_meaning} ${rec.context_sentence}`.toLowerCase();
-    return hay.includes(state.libQuery);
-  });
-
-  els.libraryTotalCount.textContent = String(filtered.length);
-  if (!filtered.length) {
-    els.libraryList.innerHTML = '<div class="lib-empty">没有匹配的词条。</div>';
-    return;
-  }
-
-  els.libraryList.innerHTML = filtered.map(rec => {
-    const tagClass = rec.dataFlag === 'needs_check' ? 'needs_check' : rec.srsState;
-    const tagText = rec.dataFlag === 'needs_check'
-      ? '待核对'
-      : rec.srsState === 'mastered_check'
-        ? '长间隔'
-        : rec.srsState === 'new'
-          ? '新词'
-          : '复习中';
-    return `
-      <div class="lib-item">
-        <div class="lib-main">
-          <strong>${escapeHtml(rec.word)}</strong>
-          <small>${escapeHtml(rec.short_meaning || rec.translation || '')}</small>
-        </div>
-        <span class="lib-tag ${tagClass}">${tagText}</span>
-      </div>
-    `;
-  }).join('');
 }
 
 function renderMe() {
   els.dailyLimitSelect.value = String(state.dailyLimit);
   els.pwaStatusText.textContent = state.pwaStatus;
 
+  const withCtx = state.records.filter(r => String(r.context_sentence || '').trim()).length;
+  const pct = state.records.length ? Math.round((withCtx / state.records.length) * 100) : 0;
+  els.meCoverageText.textContent = `${withCtx} / ${state.records.length} 词已有语境句（${pct}%）`;
+
   const plan = computeFuture7DaysPlan(state.records, new Date(), {
-    dailyLimit: state.dailyLimit,
-    timeZone: STUDY_TIMEZONE,
-    rolloverHour: STUDY_ROLLOVER_HOUR,
+    dailyLimit: state.dailyLimit, timeZone: STUDY_TIMEZONE, rolloverHour: STUDY_ROLLOVER_HOUR,
   });
   const total7 = plan.reduce((acc, d) => acc + d.rawDue, 0);
   const tomorrow = plan[1];
@@ -1082,33 +1535,32 @@ function renderSyncUI() {
   let badge = '本地 V2 · 后端待部署';
   let tone = '';
   let detail = '仅保存在当前设备（待部署 Code.gs 完成 ping 实测后开启跨设备同步）';
-
   if (FIXTURE_MODE) {
-    badge = '演示数据';
-    tone = 'warn';
-    detail = '演示模式（?fixture=1），不写入真实词库';
+    badge = '演示数据'; tone = 'warn'; detail = '演示模式（?fixture=1），不写入真实词库';
   } else if (!state.isOnline) {
-    badge = `离线可用 · 队列 ${state.pendingActions.length}`;
-    tone = 'warn';
+    badge = `离线可用 · 队列 ${state.pendingActions.length}`; tone = 'warn';
     detail = `离线中：可继续复习已缓存队列，恢复网络后自动补传（${state.pendingActions.length} 条）`;
   } else if (state.isSyncing) {
-    badge = '同步中…';
-    detail = '正在提交待同步队列…';
+    badge = '同步中…'; detail = '正在提交待同步队列…';
   } else if (state.backendV2Ready) {
     badge = state.pendingActions.length ? `待同步 ${state.pendingActions.length}` : 'V2 已连接';
     tone = state.pendingActions.length ? 'warn' : 'ok';
     detail = `V2 后端已连通 · 待同步 ${state.pendingActions.length} 条`;
   }
-
   els.syncBadge.textContent = badge;
   els.syncBadge.dataset.tone = tone;
   if (els.meSyncDetail) els.meSyncDetail.textContent = detail;
 }
 
+function setInlineFeedback(el, msg, tone = '') {
+  el.hidden = !msg;
+  el.textContent = msg;
+  el.dataset.tone = tone;
+}
+
 function renderHighlightedText(el, sentence, targetWord) {
   el.textContent = '';
-  const segs = highlightTargetInSentence(sentence, targetWord);
-  for (const seg of segs) {
+  for (const seg of highlightTargetInSentence(sentence, targetWord)) {
     if (seg.highlight) {
       const mark = document.createElement('mark');
       mark.textContent = seg.text;
@@ -1122,28 +1574,22 @@ function renderHighlightedText(el, sentence, targetWord) {
 async function speakWord(word) {
   if (!state.soundEnabled || !word) return;
   stopAudio();
-
   const key = word.toLowerCase();
   const cached = state.contextCache[key];
   let audioUrl = cached?.audioUrl || '';
-
   if (!audioUrl && state.isOnline) {
     const fetched = await fetchDictionaryContext(word, { cache: state.contextCache });
     audioUrl = fetched.audioUrl || '';
     writeContextCache(state.contextCache);
   }
-
   if (audioUrl) {
     try {
       const audio = new Audio(audioUrl);
       state.activeAudio = audio;
       await audio.play();
       return;
-    } catch {
-      // Fallback to speechSynthesis
-    }
+    } catch { /* fallback */ }
   }
-
   if ('speechSynthesis' in window) {
     window.speechSynthesis.cancel();
     const utt = new SpeechSynthesisUtterance(word);
@@ -1154,13 +1600,8 @@ async function speakWord(word) {
 }
 
 function stopAudio() {
-  if (state.activeAudio) {
-    state.activeAudio.pause();
-    state.activeAudio = null;
-  }
-  if ('speechSynthesis' in window) {
-    window.speechSynthesis.cancel();
-  }
+  if (state.activeAudio) { state.activeAudio.pause(); state.activeAudio = null; }
+  if ('speechSynthesis' in window) window.speechSynthesis.cancel();
 }
 
 function toggleSound(enabled) {
@@ -1176,11 +1617,8 @@ function updateSoundUI() {
 }
 
 function applyTheme(theme) {
-  if (theme === 'system') {
-    delete document.documentElement.dataset.theme;
-  } else {
-    document.documentElement.dataset.theme = theme;
-  }
+  if (theme === 'system') delete document.documentElement.dataset.theme;
+  else document.documentElement.dataset.theme = theme;
 }
 
 function extractMetaSlice(rec) {
@@ -1201,6 +1639,7 @@ function extractMetaSlice(rec) {
     collocations: rec.collocations,
     context_sentence: rec.context_sentence,
     context_source: rec.context_source,
+    source_ref: rec.source_ref || '',
     note: rec.note,
     dataFlag: rec.dataFlag,
     legacy_created_at: rec.legacy_created_at || '',
@@ -1209,10 +1648,7 @@ function extractMetaSlice(rec) {
   };
 }
 
-function setBanner(msg, tone = 'warn') {
-  state.bannerMessage = msg;
-  state.bannerTone = tone;
-}
+function setBanner(msg, tone = 'warn') { state.bannerMessage = msg; state.bannerTone = tone; }
 
 function persistState() {
   try {
@@ -1228,29 +1664,15 @@ function readDailyLimit() {
   const n = Number(localStorage.getItem(KEYS.DAILY_LIMIT) || DAILY_LIMIT_DEFAULT);
   return [10, 15, 20, 30].includes(n) ? n : DAILY_LIMIT_DEFAULT;
 }
-
 function readJson(key, fallback) {
-  try {
-    const val = JSON.parse(localStorage.getItem(key) || 'null');
-    return val ?? fallback;
-  } catch {
-    return fallback;
-  }
+  try { const val = JSON.parse(localStorage.getItem(key) || 'null'); return val ?? fallback; } catch { return fallback; }
 }
-
 function readSound() {
-  try {
-    return localStorage.getItem(KEYS.SOUND) !== 'false';
-  } catch {
-    return true;
-  }
+  try { return localStorage.getItem(KEYS.SOUND) !== 'false'; } catch { return true; }
 }
-
 function escapeHtml(text) {
-  return String(text || '')
-    .replaceAll('&', '&amp;')
-    .replaceAll('<', '&lt;')
-    .replaceAll('>', '&gt;')
-    .replaceAll('"', '&quot;')
-    .replaceAll("'", '&#039;');
+  return String(text || '').replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;').replaceAll('"', '&quot;').replaceAll("'", '&#039;');
+}
+function escapeAttr(text) {
+  return escapeHtml(text).replaceAll('`', '&#096;');
 }

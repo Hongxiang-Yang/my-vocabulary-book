@@ -116,6 +116,7 @@ export function extractMetaFromRecord(record) {
       : (Array.isArray(existing.collocations) ? existing.collocations.slice(0, MAX_COLLOCATIONS) : []),
     context_sentence: record?.context_sentence ?? existing.context_sentence ?? '',
     context_source: record?.context_source ?? existing.context_source ?? 'placeholder',
+    source_ref: record?.source_ref ?? existing.source_ref ?? '',
     note: record?.note ?? existing.note ?? '',
     dataFlag: record?.dataFlag ?? existing.dataFlag ?? '',
     legacy_created_at: record?.legacy_created_at ?? existing.legacy_created_at ?? '',

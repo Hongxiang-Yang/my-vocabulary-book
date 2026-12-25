@@ -5,7 +5,7 @@
     <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
     <meta name="color-scheme" content="light dark">
     <meta name="theme-color" content="#f6f7f9" media="(prefers-color-scheme: light)">
-    <meta name="theme-color" content="#101216" media="(prefers-color-scheme: dark)">
+    <meta name="theme-color" content="#1f3131" media="(prefers-color-scheme: dark)">
     <meta name="apple-mobile-web-app-capable" content="yes">
     <meta name="mobile-web-app-capable" content="yes">
     <meta name="apple-mobile-web-app-title" content="语料本">
@@ -56,7 +56,7 @@
             </div>
 
             <h1 id="todayHeading" class="hero-title">今天 10 个词</h1>
-            <p id="todaySubtitle" class="hero-sub">约 2 分钟 · 每日上限 10 词</p>
+            <p id="todaySubtitle" class="hero-sub">约 2 分钟</p>
 
             <div id="todayProgressWrap" class="progress-wrap" hidden>
               <div class="progress-track" role="progressbar" aria-valuemin="0" aria-valuemax="10" aria-valuenow="0" id="homeProgressBar">
@@ -130,12 +130,15 @@
                     <button id="editContextToggle" class="link-btn small" type="button">+ 补原句</button>
                   </div>
                   <p id="backContextText" class="context-recap" hidden></p>
+                  <p id="backSourceRef" class="source-ref-line" hidden></p>
                   <p id="backNoteText" class="note-recap" hidden></p>
                 </div>
 
                 <form id="editContextForm" class="edit-form" hidden>
                   <label for="editSentenceInput">原句（保存后标记为“原句”）</label>
                   <textarea id="editSentenceInput" rows="3" placeholder="粘贴论文或阅读中遇到的那句话…"></textarea>
+                  <label for="editSourceInput">来源（可选）</label>
+                  <input id="editSourceInput" type="text" placeholder="论文简称 / 书名 / URL">
                   <label for="editNoteInput">备注（可选）</label>
                   <input id="editNoteInput" type="text" placeholder="为什么收藏、常用搭配或辨析">
                   <div class="edit-actions">
@@ -208,31 +211,102 @@
           </div>
         </section>
 
-        <!-- Tab 2: Capture (Stage 4 preview shell) -->
+        <!-- Tab 2: Capture (Stage 4 full loop: paste sentence/paragraph + manual add) -->
         <section id="viewCapture" class="view" hidden aria-labelledby="captureHeading">
-          <div class="panel-card">
+          <div class="section-head-row">
             <h1 id="captureHeading" class="section-title">收藏</h1>
-            <p class="section-sub">粘贴句子自动高亮生词并连同原句入库，将在<strong>阶段 ④</strong> 上线。</p>
-            <p class="quiet-hint">目前复习时可点击卡片角落的 <strong>+ 补原句</strong>，提前沉淀你读到的论文原句。</p>
+            <div class="segmented" role="tablist" aria-label="收藏模式">
+              <button class="seg-btn active" type="button" role="tab" aria-selected="true" data-cap-mode="sentence">粘贴原句</button>
+              <button class="seg-btn" type="button" role="tab" aria-selected="false" data-cap-mode="manual">手动加词</button>
+            </div>
           </div>
+
+          <!-- Mode A: Paste sentence / paragraph -->
+          <div id="captureSentencePanel" class="panel-card">
+            <label class="field-label" for="captureTextInput">粘贴论文或阅读中的句子 / 段落</label>
+            <textarea id="captureTextInput" class="capture-textarea" rows="4" placeholder="例如：Our cross-modal ablation study mitigates domain shift without degrading convergence."></textarea>
+
+            <label class="field-label" for="captureSourceInput">来源（可选）</label>
+            <input id="captureSourceInput" class="field-input" type="text" placeholder="论文标题 / 作者年份 / 书名">
+
+            <div id="captureTokensWrap" class="tokens-wrap" hidden>
+              <div class="tokens-head">
+                <span class="mini-label">点选要收藏的生词（灰显词点选可补原句）</span>
+                <button id="clearTokensBtn" class="link-btn small" type="button">清空选择</button>
+              </div>
+              <div id="captureTokenArea" class="token-area" role="group" aria-label="候选生词"></div>
+            </div>
+
+            <div id="captureFeedback" class="capture-feedback" role="status" aria-live="polite" hidden></div>
+
+            <button id="saveSelectedBtn" class="primary-cta" type="button" disabled>连同原句保存（0）</button>
+          </div>
+
+          <!-- Mode B: Manual add -->
+          <form id="captureManualPanel" class="panel-card" hidden>
+            <div class="field-group">
+              <label class="field-label" for="manualWordInput">单词 / 短语</label>
+              <div class="input-with-btn">
+                <input id="manualWordInput" class="field-input" type="text" autocomplete="off" spellcheck="false" placeholder="例如：epistemic 或 cutting-edge">
+                <button id="manualLookupBtn" class="small-ghost" type="button">查词</button>
+              </div>
+            </div>
+
+            <div class="field-group">
+              <div class="label-row">
+                <label class="field-label" for="manualSentenceInput">原句（推荐，保证复习有语境）</label>
+                <button id="manualFillExampleBtn" class="link-btn small" type="button">拉取词典例句</button>
+              </div>
+              <textarea id="manualSentenceInput" class="capture-textarea compact" rows="2" placeholder="贴入包含该词的一句话"></textarea>
+            </div>
+
+            <div class="field-group">
+              <label class="field-label" for="manualMeaningInput">一句话中文释义</label>
+              <input id="manualMeaningInput" class="field-input" type="text" placeholder="查词自动填充，也可手动修改">
+            </div>
+
+            <div class="field-group">
+              <label class="field-label" for="manualSourceInput">来源（可选）</label>
+              <input id="manualSourceInput" class="field-input" type="text" placeholder="论文简称 / 书名 / 网页">
+            </div>
+
+            <details class="full-details">
+              <summary>完整释义 / 备注（可选）</summary>
+              <textarea id="manualFullInput" class="capture-textarea compact" rows="3" style="margin-top:8px;" placeholder="可选完整词典释义"></textarea>
+            </details>
+
+            <div id="manualFeedback" class="capture-feedback" role="status" aria-live="polite" hidden></div>
+
+            <button id="manualSaveBtn" class="primary-cta" type="submit" disabled>保存到语料本</button>
+          </form>
         </section>
 
-        <!-- Tab 3: Library (lightweight searchable view) -->
+        <!-- Tab 3: Library (search, filter, missing-context backfill, detail editor) -->
         <section id="viewLibrary" class="view" hidden aria-labelledby="libraryHeading">
           <div class="library-head">
             <h1 id="libraryHeading" class="section-title">词库 <span id="libraryTotalCount" class="count-pill">0</span></h1>
-            <input id="librarySearch" class="search-input" type="search" placeholder="搜索单词或释义…">
+            <input id="librarySearch" class="search-input" type="search" placeholder="搜索单词、释义、原句或来源…">
             <div class="chip-row" role="group" aria-label="词库筛选">
               <button class="filter-chip active" type="button" data-lib-filter="all">全部</button>
+              <button class="filter-chip" type="button" data-lib-filter="missing_context">缺语境</button>
               <button class="filter-chip" type="button" data-lib-filter="learning">学习中</button>
               <button class="filter-chip" type="button" data-lib-filter="mastered_check">长间隔</button>
               <button class="filter-chip" type="button" data-lib-filter="needs_check">待核对</button>
             </div>
           </div>
+
+          <div id="backfillCard" class="backfill-card" hidden>
+            <div class="backfill-copy">
+              <strong id="backfillTitle">老词语境覆盖率 —%</strong>
+              <small id="backfillSub">点击可从 Wiktionary / Tatoeba / 词典批量补齐真实例句</small>
+            </div>
+            <button id="backfillRunBtn" class="small-primary" type="button">补齐例句</button>
+          </div>
+
           <div id="libraryList" class="library-list" aria-live="polite"></div>
         </section>
 
-        <!-- Tab 4: Me / Settings (quiet 7-day line, daily limit, theme, sync, PWA info) -->
+        <!-- Tab 4: Me / Settings -->
         <section id="viewMe" class="view" hidden aria-labelledby="meHeading">
           <h1 id="meHeading" class="section-title">我的</h1>
 
@@ -283,6 +357,13 @@
 
             <div class="setting-row">
               <div>
+                <strong>语境覆盖率</strong>
+                <small id="meCoverageText">—</small>
+              </div>
+            </div>
+
+            <div class="setting-row">
+              <div>
                 <strong>本地 V2 备份</strong>
                 <small>导出当前设备完整记录为 JSON</small>
               </div>
@@ -311,7 +392,65 @@
       </main>
     </div>
 
-    <!-- Bottom 4-Tab Navigation (mobile fixed bottom; desktop centered top/bottom pill; hidden in review focus mode) -->
+    <!-- Library Word Detail Editor Sheet -->
+    <div id="wordEditorBackdrop" class="sheet-backdrop" hidden>
+      <div id="wordEditorSheet" class="editor-sheet" role="dialog" aria-modal="true" aria-labelledby="sheetWordTitle">
+        <div class="sheet-head">
+          <div>
+            <h2 id="sheetWordTitle" class="sheet-word">—</h2>
+            <small id="sheetWordMeta" class="sheet-meta"></small>
+          </div>
+          <button id="closeSheetBtn" class="icon-btn" type="button" aria-label="关闭编辑">✕</button>
+        </div>
+
+        <form id="sheetForm" class="sheet-form">
+          <div class="field-group">
+            <label class="field-label" for="sheetMeaningInput">一句话中文释义</label>
+            <input id="sheetMeaningInput" class="field-input" type="text">
+          </div>
+
+          <div class="field-group">
+            <div class="label-row">
+              <label class="field-label" for="sheetSentenceInput">原句 / 语境句</label>
+              <button id="sheetFetchExampleBtn" class="link-btn small" type="button">拉取真实词典例句</button>
+            </div>
+            <textarea id="sheetSentenceInput" class="capture-textarea compact" rows="3" placeholder="粘贴你在阅读中遇到的原句"></textarea>
+          </div>
+
+          <div class="field-group">
+            <label class="field-label" for="sheetCollocationsInput">常用搭配（每行一条）</label>
+            <textarea id="sheetCollocationsInput" class="capture-textarea compact" rows="2" placeholder="例如：aggregate data · 汇总数据"></textarea>
+          </div>
+
+          <div class="field-group">
+            <label class="field-label" for="sheetSourceInput">来源</label>
+            <input id="sheetSourceInput" class="field-input" type="text" placeholder="论文简称 / 书名 / URL">
+          </div>
+
+          <div class="field-group">
+            <label class="field-label" for="sheetNoteInput">备注</label>
+            <input id="sheetNoteInput" class="field-input" type="text" placeholder="写作思路 / 易混辨析">
+          </div>
+
+          <details class="full-details">
+            <summary>详细释义原文</summary>
+            <pre id="sheetFullTranslation" class="full-translation"></pre>
+          </details>
+
+          <div id="sheetFeedback" class="capture-feedback" role="status" aria-live="polite" hidden></div>
+
+          <div class="sheet-actions">
+            <button id="sheetSaveBtn" class="primary-cta" type="submit">保存修改</button>
+            <div class="sheet-secondary-row">
+              <button id="sheetRelookupBtn" class="small-ghost" type="button">重新查词核对</button>
+              <button id="sheetDeleteBtn" class="small-danger" type="button">删除</button>
+            </div>
+          </div>
+        </form>
+      </div>
+    </div>
+
+    <!-- Bottom 4-Tab Navigation -->
     <nav id="bottomNav" class="bottom-nav" aria-label="主导航" hidden>
       <button class="nav-tab active" type="button" data-tab="today" aria-current="page">
         <svg viewBox="0 0 24 24" aria-hidden="true">

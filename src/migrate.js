@@ -208,6 +208,7 @@ function buildV2FromLegacy(raw, schedule) {
     collocations: parsed.collocations,
     context_sentence: contextSentence,
     context_source: contextSource,
+    source_ref: '',
     note: '',
     dataFlag,
     legacy_created_at: created.normalized ? created.raw : '',
