@@ -1,0 +1,34 @@
+{
+  "id": "./",
+  "name": "Hongxiang Vocabulary",
+  "short_name": "语料本",
+  "description": "面向学术阅读与写作的个人语料本与间隔重复复习",
+  "lang": "zh-CN",
+  "start_url": "./",
+  "scope": "./",
+  "display": "standalone",
+  "orientation": "portrait",
+  "background_color": "#0d131f",
+  "theme_color": "#0d131f",
+  "categories": ["education", "productivity", "books"],
+  "icons": [
+    {
+      "src": "./icons/icon-192.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "./icons/icon-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "./icons/icon-maskable-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "maskable"
+    }
+  ]
+}
