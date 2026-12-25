@@ -39,7 +39,9 @@ function doGet(e) {
   var callback = params.callback || '';
   try {
     if (params.action && params.action !== 'list') {
-      assertAuthorized_(params.token || '');
+      if (isProtectedWrite_(params)) {
+        assertAuthorized_(params.token || '');
+      }
       var result = dispatchAction_(params);
       return buildOutput_(result, callback);
     }
@@ -62,7 +64,7 @@ function doPost(e) {
       throw new Error('Invalid JSON payload');
     }
     var queryToken = (e && e.parameter && e.parameter.token) || '';
-    if (payload.action !== 'ping') {
+    if (isProtectedWrite_(payload)) {
       assertAuthorized_(payload.token || queryToken);
     }
     var result = dispatchAction_(payload);
@@ -70,6 +72,25 @@ function doPost(e) {
   } catch (err) {
     return buildOutput_({ ok: false, error: String(err && err.message ? err.message : err) }, '');
   }
+}
+
+/**
+ * Decision 4 scope: when SYNC_TOKEN is eventually enabled, protect only V2 meta/delete
+ * writes. Legacy field-only Easydict upserts (no meta_json/meta) remain compatible until
+ * Easydict token passing (`?token=...`) is confirmed.
+ */
+function isProtectedWrite_(payload) {
+  var action = String((payload && payload.action) || '');
+  if (action === 'ping' || action === 'list' || action === 'lookup' || !action) {
+    return false;
+  }
+  if (action === 'delete' || action === 'patch_meta' || action === 'batch') {
+    return true;
+  }
+  if (payload && (payload.meta_json || payload.meta)) {
+    return true;
+  }
+  return false;
 }
 
 function dispatchAction_(payload) {
