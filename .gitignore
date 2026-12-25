@@ -1,0 +1,9 @@
+# Private local vocabulary backups (never commit personal word data to public repo)
+backup/
+*.local.json
+*.local.csv
+
+# OS / tooling
+.DS_Store
+node_modules/
+*.log
