@@ -13,6 +13,7 @@ import { detectDataFlag, parseLegacyTranslation } from './parser.js';
 import {
   buildTodaySnapshot,
   computeFuture7DaysDue,
+  computeFuture7DaysPlan,
   dayKeyToDueIso,
   getStudyDayKey,
 } from './srs.js';
@@ -287,6 +288,7 @@ export function buildMigrationReport(rawRecords, migratedRecords, todaySnapshot,
         : 0,
     },
     future7Days: computeFuture7DaysDue(migratedRecords, now, options),
+    future7DaysPlan: computeFuture7DaysPlan(migratedRecords, now, { ...options, dailyLimit: todaySnapshot.dailyLimit }),
     metaJsonChars: {
       min: metaSizes[0] || 0,
       avg: metaSizes.length ? Math.round(sumSizes / metaSizes.length) : 0,

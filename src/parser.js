@@ -76,7 +76,10 @@ export function parseLegacyTranslation(translation = '', service = '', word = ''
   let phonetic = '';
   let embeddedExample = '';
   const posList = [];
-  const meaningChunks = [];
+  const primaryChunks = [];
+  const abbrChunks = [];
+  const chineseLineChunks = [];
+  const webPosChunks = [];
   const collocations = [];
   const lowerWord = String(word || '').trim().toLowerCase();
 
@@ -92,8 +95,8 @@ export function parseLegacyTranslation(translation = '', service = '', word = ''
     }
 
     if (/^Chinese:\s*/i.test(line)) {
-      const zh = line.replace(/^Chinese:\s*/i, '').trim();
-      if (zh) meaningChunks.push(zh);
+      const zh = cleanGloss(line.replace(/^Chinese:\s*/i, ''));
+      if (zh) chineseLineChunks.push(zh);
       continue;
     }
 
@@ -104,10 +107,16 @@ export function parseLegacyTranslation(translation = '', service = '', word = ''
 
     const posMatch = line.match(POS_LINE_RE);
     if (posMatch) {
-      const pos = `${posMatch[1].toLowerCase()}.`;
+      const rawPos = posMatch[1].toLowerCase();
+      const pos = `${rawPos}.`;
       if (!posList.includes(pos)) posList.push(pos);
-      if (meaningChunks.length < 2) {
-        meaningChunks.push(cleanGloss(posMatch[2]));
+      const cleaned = cleanGloss(posMatch[2]);
+      if (cleaned) {
+        if (rawPos === 'abbr') {
+          abbrChunks.push(cleaned);
+        } else if (primaryChunks.length < 2) {
+          primaryChunks.push(cleaned);
+        }
       }
       continue;
     }
@@ -117,8 +126,8 @@ export function parseLegacyTranslation(translation = '', service = '', word = ''
     if (webPosMatch) {
       const shortPos = abbreviatePos(webPosMatch[1]);
       if (shortPos && !posList.includes(shortPos)) posList.push(shortPos);
-      if (meaningChunks.length < 2) {
-        meaningChunks.push(webPosMatch[2].replace(/\.$/, '').trim());
+      if (webPosChunks.length < 2) {
+        webPosChunks.push(cleanGloss(webPosMatch[2].replace(/\.$/, '')));
       }
       continue;
     }
@@ -139,15 +148,24 @@ export function parseLegacyTranslation(translation = '', service = '', word = ''
     }
   }
 
-  // Fallback for DeepL / single-line plain Chinese translations
-  if (!meaningChunks.length) {
-    meaningChunks.push(cleanGloss(lines[0]));
-  }
+  // Priority: Chinese: line (avoids mixing Chinese + English) -> lexical POS -> abbr. -> web POS -> first line
+  const meaningChunks = chineseLineChunks.length
+    ? chineseLineChunks
+    : primaryChunks.length
+      ? primaryChunks
+      : abbrChunks.length
+        ? abbrChunks
+        : webPosChunks.length
+          ? webPosChunks
+          : [cleanGloss(lines[0])];
+
+  // If abbr. was bypassed in favor of a lexical POS, order lexical POS first in label
+  const orderedPos = [...posList].sort((a, b) => (a === 'abbr.' ? 1 : 0) - (b === 'abbr.' ? 1 : 0));
 
   const shortMeaning = buildShortMeaning(meaningChunks);
   return {
     short_meaning: shortMeaning,
-    pos: posList.slice(0, 3).join(' / '),
+    pos: orderedPos.slice(0, 3).join(' / '),
     phonetic,
     collocations,
     embeddedExample,
@@ -182,9 +200,14 @@ export function detectDataFlag(record, parsed = null) {
 function cleanGloss(text) {
   return String(text || '')
     .replace(/<[^>]+>/g, '') // Strip Youdao tags like <英>, <美>, <旧>
-    .replace(/（[^）]{1,18}）/g, '')
-    .replace(/\([^)]{1,18}\)/g, '')
+    .replace(/（[^）]{1,45}）/g, '')
+    .replace(/\([^)]{1,45}\)/g, '')
+    .replace(/\.{3,}|…{2,}/g, '…') // Collapse Youdao repeated dot noise (".......")
+    .replace(/\s*…\s*/g, '…')
+    .replace(/[，,]{2,}/g, '，')
+    .replace(/[；;]{2,}/g, '；')
     .replace(/\s+/g, ' ')
+    .replace(/^[，；、\s]+|[，；、\s]+$/g, '')
     .trim();
 }
 

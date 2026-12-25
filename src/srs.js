@@ -337,6 +337,62 @@ export function computeFuture7DaysDue(records, now = new Date(), options = {}) {
   return buckets;
 }
 
+/**
+ * Projects daily cap truncation and rollover spillover across the next 7 study days.
+ * Each bucket exposes rawDue, carriedIn, scheduled (<= dailyLimit), and deferred.
+ */
+export function computeFuture7DaysPlan(records, now = new Date(), options = {}) {
+  const dailyLimit = Math.max(1, Number(options.dailyLimit || DAILY_LIMIT_DEFAULT));
+  const rawBuckets = computeFuture7DaysDue(records, now, options);
+  let carryOver = 0;
+
+  return rawBuckets.map(bucket => {
+    const carriedIn = carryOver;
+    const pool = bucket.count + carriedIn;
+    const scheduled = Math.min(dailyLimit, pool);
+    const deferred = Math.max(0, pool - dailyLimit);
+    carryOver = deferred;
+    return {
+      ...bucket,
+      rawDue: bucket.count,
+      carriedIn,
+      pool,
+      scheduled,
+      deferred,
+      dailyLimit,
+    };
+  });
+}
+
+export function findNextUpcomingReview(records, now = new Date(), options = {}) {
+  const timeZone = options.timeZone || STUDY_TIMEZONE;
+  const rolloverHour = options.rolloverHour ?? STUDY_ROLLOVER_HOUR;
+  const todayKey = getStudyDayKey(now, { timeZone, rolloverHour });
+  const futureCounts = new Map();
+
+  for (const record of records) {
+    if (!record?.due_at) continue;
+    const dueKey = getStudyDayKey(record.due_at, { timeZone, rolloverHour });
+    if (dueKey > todayKey) {
+      futureCounts.set(dueKey, (futureCounts.get(dueKey) || 0) + 1);
+    }
+  }
+
+  if (!futureCounts.size) {
+    return null;
+  }
+
+  const nextDayKey = [...futureCounts.keys()].sort()[0];
+  const offsetDays = diffDaysBetweenKeys(todayKey, nextDayKey);
+  const count = futureCounts.get(nextDayKey);
+  return {
+    dayKey: nextDayKey,
+    offsetDays,
+    count,
+    label: offsetDays === 1 ? '明天' : `${offsetDays}天后（${nextDayKey.slice(5)}）`,
+  };
+}
+
 export function computeStreakDays(records, now = new Date(), options = {}) {
   const timeZone = options.timeZone || STUDY_TIMEZONE;
   const rolloverHour = options.rolloverHour ?? STUDY_ROLLOVER_HOUR;
