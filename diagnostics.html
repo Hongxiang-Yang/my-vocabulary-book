@@ -1,0 +1,476 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="color-scheme" content="light dark">
+    <title>阶段 ① 验收看板 · Hongxiang Vocabulary V2</title>
+    <link rel="icon" href="./favicon.svg" type="image/svg+xml">
+    <style>
+      :root {
+        --bg: #f4f5f7;
+        --surface: #ffffff;
+        --surface-soft: #eef0f4;
+        --text: #16181d;
+        --muted: #626975;
+        --line: rgba(22, 24, 29, 0.1);
+        --accent: #0b6bcb;
+        --accent-soft: rgba(11, 107, 203, 0.12);
+        --ok: #137a49;
+        --ok-soft: rgba(19, 122, 73, 0.12);
+        --warn: #a15c07;
+        --warn-soft: rgba(161, 92, 7, 0.14);
+        --bad: #c42330;
+        --bad-soft: rgba(196, 35, 48, 0.12);
+        --radius: 14px;
+        --shadow: 0 10px 28px rgba(15, 23, 42, 0.06);
+      }
+
+      @media (prefers-color-scheme: dark) {
+        :root {
+          --bg: #0f1115;
+          --surface: #181b22;
+          --surface-soft: #222630;
+          --text: #f3f4f6;
+          --muted: #9ca3af;
+          --line: rgba(255, 255, 255, 0.1);
+          --accent: #58a6ff;
+          --accent-soft: rgba(88, 166, 255, 0.18);
+          --ok: #3fb950;
+          --ok-soft: rgba(63, 185, 80, 0.16);
+          --warn: #e3b341;
+          --warn-soft: rgba(227, 179, 65, 0.16);
+          --bad: #f85149;
+          --bad-soft: rgba(248, 81, 73, 0.16);
+          --shadow: 0 14px 36px rgba(0, 0, 0, 0.35);
+        }
+      }
+
+      * { box-sizing: border-box; }
+
+      body {
+        margin: 0;
+        background: var(--bg);
+        color: var(--text);
+        font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Segoe UI", sans-serif;
+        line-height: 1.45;
+      }
+
+      .wrap {
+        width: min(1080px, 100%);
+        margin: 0 auto;
+        padding: 18px 16px 40px;
+      }
+
+      .top {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        justify-content: space-between;
+        gap: 10px;
+        margin-bottom: 16px;
+      }
+
+      .title-group h1 {
+        margin: 0;
+        font-size: 20px;
+        font-weight: 720;
+      }
+
+      .title-group p {
+        margin: 3px 0 0;
+        font-size: 13px;
+        color: var(--muted);
+      }
+
+      .badge {
+        display: inline-flex;
+        align-items: center;
+        gap: 6px;
+        padding: 5px 10px;
+        border-radius: 999px;
+        font-size: 12px;
+        font-weight: 650;
+        background: var(--ok-soft);
+        color: var(--ok);
+        white-space: nowrap;
+      }
+
+      .badge.warn { background: var(--warn-soft); color: var(--warn); }
+      .badge.accent { background: var(--accent-soft); color: var(--accent); }
+
+      .grid {
+        display: grid;
+        grid-template-columns: 1fr;
+        gap: 12px;
+      }
+
+      .kpi-row {
+        display: grid;
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+        gap: 10px;
+        margin-bottom: 12px;
+      }
+
+      @media (min-width: 780px) {
+        .wrap { padding: 28px 24px 48px; }
+        .grid-2 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+        .kpi-row { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+      }
+
+      .card {
+        background: var(--surface);
+        border: 1px solid var(--line);
+        border-radius: var(--radius);
+        padding: 16px;
+        box-shadow: var(--shadow);
+      }
+
+      .card h2 {
+        margin: 0 0 10px;
+        font-size: 14px;
+        font-weight: 700;
+        color: var(--muted);
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        justify-content: space-between;
+        gap: 6px 8px;
+      }
+
+      .kpi-label {
+        font-size: 12px;
+        color: var(--muted);
+      }
+
+      .kpi-value {
+        margin-top: 4px;
+        font-size: 24px;
+        font-weight: 760;
+        letter-spacing: -0.02em;
+      }
+
+      .kpi-sub {
+        margin-top: 2px;
+        font-size: 12px;
+        color: var(--muted);
+      }
+
+      .bars {
+        display: grid;
+        grid-template-columns: repeat(7, minmax(0, 1fr));
+        gap: 8px;
+        align-items: end;
+        height: 120px;
+        padding-top: 8px;
+      }
+
+      .bar-col {
+        display: flex;
+        flex-direction: column;
+        align-items: center;
+        gap: 5px;
+        height: 100%;
+        justify-content: end;
+      }
+
+      .bar-count { font-size: 12px; font-weight: 650; }
+      .bar {
+        width: 100%;
+        max-width: 34px;
+        border-radius: 6px 6px 3px 3px;
+        background: var(--accent);
+        min-height: 6px;
+      }
+      .bar.today { background: var(--ok); }
+      .bar-day { font-size: 11px; color: var(--muted); }
+
+      .meter {
+        height: 12px;
+        background: var(--surface-soft);
+        border-radius: 999px;
+        overflow: hidden;
+        margin: 10px 0 8px;
+      }
+
+      .meter-fill {
+        height: 100%;
+        background: var(--ok);
+        border-radius: 999px;
+      }
+
+      .meta-row {
+        display: flex;
+        justify-content: space-between;
+        font-size: 12px;
+        color: var(--muted);
+      }
+
+      .hash {
+        font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+        font-size: 11px;
+        word-break: break-all;
+        background: var(--surface-soft);
+        padding: 8px 10px;
+        border-radius: 8px;
+        margin-top: 8px;
+      }
+
+      .srs-buttons {
+        display: grid;
+        grid-template-columns: repeat(3, minmax(0, 1fr));
+        gap: 8px;
+        margin-top: 10px;
+      }
+
+      button {
+        border: 1px solid var(--line);
+        background: var(--surface-soft);
+        color: var(--text);
+        border-radius: 10px;
+        padding: 10px 8px;
+        font: inherit;
+        font-size: 13px;
+        font-weight: 650;
+        cursor: pointer;
+      }
+
+      button:focus-visible {
+        outline: 2px solid var(--accent);
+        outline-offset: 2px;
+      }
+
+      button.again { background: var(--bad-soft); color: var(--bad); border-color: transparent; }
+      button.hard { background: var(--warn-soft); color: var(--warn); border-color: transparent; }
+      button.good { background: var(--ok-soft); color: var(--ok); border-color: transparent; }
+      button small { display: block; font-weight: 500; opacity: 0.88; margin-top: 2px; font-size: 11px; }
+
+      .sample-list {
+        display: grid;
+        gap: 8px;
+      }
+
+      .sample-item {
+        padding: 10px 12px;
+        border-radius: 10px;
+        background: var(--surface-soft);
+        border: 1px solid var(--line);
+      }
+
+      .sample-head {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 8px;
+      }
+
+      .sample-head strong { font-size: 15px; }
+      .sample-meaning { font-size: 13px; margin-top: 3px; }
+      .sample-tags { font-size: 11px; color: var(--muted); margin-top: 4px; }
+
+      .chip {
+        font-size: 11px;
+        font-weight: 650;
+        padding: 2px 7px;
+        border-radius: 999px;
+        background: var(--accent-soft);
+        color: var(--accent);
+      }
+      .chip.flag { background: var(--bad-soft); color: var(--bad); }
+      .chip.mastered { background: var(--ok-soft); color: var(--ok); }
+    </style>
+  </head>
+  <body>
+    <main class="wrap">
+      <header class="top">
+        <div class="title-group">
+          <h1>阶段 ① 验收看板（脱敏 Fixture）</h1>
+          <p>Hongxiang Vocabulary V2 · 数据模型 / 幂等迁移 / 简化版 FSRS 验证</p>
+        </div>
+        <span id="idempotentBadge" class="badge">校验中…</span>
+      </header>
+
+      <section class="kpi-row" aria-label="迁移核心指标">
+        <div class="card">
+          <div class="kpi-label">记录完整性</div>
+          <div id="kpiTotal" class="kpi-value">—</div>
+          <div id="kpiTotalSub" class="kpi-sub">加载中…</div>
+        </div>
+        <div class="card">
+          <div class="kpi-label">Today 快照（伦敦 04:00）</div>
+          <div id="kpiToday" class="kpi-value">—</div>
+          <div id="kpiTodaySub" class="kpi-sub">默认上限 10 词</div>
+        </div>
+        <div class="card">
+          <div class="kpi-label">mastered 长间隔抽查</div>
+          <div id="kpiMastered" class="kpi-value">—</div>
+          <div id="kpiMasteredSub" class="kpi-sub">回涌 Today：—</div>
+        </div>
+        <div class="card">
+          <div class="kpi-label">待核对 / 时间修复</div>
+          <div id="kpiClean" class="kpi-value">—</div>
+          <div id="kpiCleanSub" class="kpi-sub">generic rule 检测</div>
+        </div>
+      </section>
+
+      <section class="grid grid-2">
+        <article class="card">
+          <h2>
+            <span>未来 7 天到期分摊</span>
+            <span id="dayKeyBadge" class="badge accent">Europe/London</span>
+          </h2>
+          <div id="forecastBars" class="bars" role="img" aria-label="未来七天到期词数分布柱状图"></div>
+        </article>
+
+        <article class="card">
+          <h2>
+            <span>meta_json 容量预算</span>
+            <span id="metaCapBadge" class="badge">Sheets 50k 字符上限</span>
+          </h2>
+          <div id="metaSummary" class="kpi-sub">平均 — / 最大 — 字符（含 30 条日志预计 ~3.6 KB）</div>
+          <div class="meter"><div id="metaMeter" class="meter-fill" style="width: 8%;"></div></div>
+          <div class="meta-row">
+            <span>实际均值</span>
+            <span>软上限 12,000</span>
+            <span>硬上限 50,000</span>
+          </div>
+          <div id="hashBox" class="hash">SHA-256 计算中…</div>
+        </article>
+      </section>
+
+      <section class="grid grid-2" style="margin-top: 12px;">
+        <article class="card">
+          <h2>
+            <span>简化版 FSRS 三档试算</span>
+            <button id="resetSrs" type="button" style="padding: 4px 10px; font-size: 12px;">重置</button>
+          </h2>
+          <div id="srsStats" class="kpi-sub">初始新词 · S=0 · D=5.0 · reps=0 · lapses=0</div>
+          <div class="srs-buttons">
+            <button id="btnAgain" class="again" type="button">忘了<small id="lblAgain">明天</small></button>
+            <button id="btnHard" class="hard" type="button">模糊<small id="lblHard">2天后</small></button>
+            <button id="btnGood" class="good" type="button">记得<small id="lblGood">4天后</small></button>
+          </div>
+        </article>
+
+        <article class="card">
+          <h2>
+            <span>首批样本解析预览（脱敏）</span>
+            <span class="badge warn">阶段 ② 语境待接入</span>
+          </h2>
+          <div id="sampleList" class="sample-list"></div>
+        </article>
+      </section>
+    </main>
+
+    <script type="module">
+      import { DAILY_LIMIT_DEFAULT, META_JSON_SOFT_LIMIT_CHARS } from './src/schema.js';
+      import { RATING, computeNextSrs, previewIntervals } from './src/srs.js';
+      import { migrateRecords } from './src/migrate.js';
+
+      const REF_NOW = '2026-12-25T20:00:00.000Z';
+
+      async function sha256Hex(text) {
+        const buf = new TextEncoder().encode(text);
+        const digest = await crypto.subtle.digest('SHA-256', buf);
+        return [...new Uint8Array(digest)].map(b => b.toString(16).padStart(2, '0')).join('');
+      }
+
+      async function init() {
+        const resp = await fetch('./tests/fixtures/words-legacy-sanitized.json');
+        const fixture = await resp.json();
+        const pass1 = migrateRecords(fixture.records, { now: REF_NOW, dailyLimit: DAILY_LIMIT_DEFAULT });
+        const pass2 = migrateRecords(pass1.records, { now: REF_NOW, dailyLimit: DAILY_LIMIT_DEFAULT });
+
+        const h1 = await sha256Hex(JSON.stringify(pass1.records));
+        const h2 = await sha256Hex(JSON.stringify(pass2.records));
+        const r = pass1.report;
+
+        const badge = document.querySelector('#idempotentBadge');
+        badge.textContent = h1 === h2 ? '幂等校验通过 · SHA-256 一致' : '幂等校验失败';
+
+        document.querySelector('#kpiTotal').textContent = `${r.outputCount} / ${r.inputCount}`;
+        document.querySelector('#kpiTotalSub').textContent = `丢失 ${r.lostCount} · new ${r.byState.new} / review ${r.byState.review}`;
+        document.querySelector('#kpiToday').textContent = `${r.today.selectedCount} 词`;
+        document.querySelector('#kpiTodaySub').textContent = `积压顺延 ${r.today.backlogRemaining} · 约 2 分钟`;
+        document.querySelector('#kpiMastered').textContent = `${r.byState.mastered_check} 词`;
+        document.querySelector('#kpiMasteredSub').textContent = `14天内回涌 Today：${r.masteredUnder14Days}`;
+        document.querySelector('#kpiClean').textContent = `${r.flaggedCount} / ${r.normalizedCreatedCount}`;
+        document.querySelector('#kpiCleanSub').textContent = `待核对 ${r.flaggedCount} · 修复时间格式 ${r.normalizedCreatedCount}`;
+
+        document.querySelector('#dayKeyBadge').textContent = `${r.today.dayKey} · ${r.today.timeZone}`;
+
+        const maxCount = Math.max(...r.future7Days.map(d => d.count), 1);
+        const barsEl = document.querySelector('#forecastBars');
+        barsEl.innerHTML = r.future7Days.map((d, idx) => {
+          const pct = Math.max(8, Math.round((d.count / maxCount) * 84));
+          const label = idx === 0 ? '今天' : d.dayKey.slice(5);
+          return `
+            <div class="bar-col">
+              <span class="bar-count">${d.count}</span>
+              <div class="bar ${idx === 0 ? 'today' : ''}" style="height: ${pct}%"></div>
+              <span class="bar-day">${label}</span>
+            </div>
+          `;
+        }).join('');
+
+        const estWith30Logs = r.metaJsonChars.avg + 3000;
+        const pctWidth = Math.min(100, Math.max(4, Math.round((estWith30Logs / 50000) * 100)));
+        document.querySelector('#metaSummary').textContent =
+          `当前均值 ${r.metaJsonChars.avg} / 最大 ${r.metaJsonChars.max} 字符（预估满 30 条日志 ~${estWith30Logs} 字符，低于软上限 ${META_JSON_SOFT_LIMIT_CHARS}）`;
+        document.querySelector('#metaMeter').style.width = `${pctWidth}%`;
+        document.querySelector('#hashBox').textContent = `pass1 === pass2: ${h1}`;
+
+        const samples = [
+          pass1.records.find(x => x.dataFlag === 'needs_check'),
+          pass1.records.find(x => x.word === 'ablation' || x.word === 'cutting-edge' || x.srsState === 'review'),
+          pass1.records.find(x => x.srsState === 'mastered_check'),
+        ].filter(Boolean);
+
+        document.querySelector('#sampleList').innerHTML = samples.map(item => `
+          <div class="sample-item">
+            <div class="sample-head">
+              <strong>${item.word}</strong>
+              <span class="chip ${item.dataFlag ? 'flag' : (item.srsState === 'mastered_check' ? 'mastered' : '')}">
+                ${item.dataFlag ? 'needs_check' : item.srsState}
+              </span>
+            </div>
+            <div class="sample-meaning">${item.pos ? `${item.pos} ` : ''}${item.short_meaning}</div>
+            <div class="sample-tags">来源 ${item.source} · meta_json ${item.meta_json.length} chars · 搭配 ${item.collocations.length}</div>
+          </div>
+        `).join('');
+
+        let simState = {};
+        let simNow = new Date(REF_NOW);
+
+        function renderSrs() {
+          const prev = previewIntervals(simState, simNow);
+          document.querySelector('#lblAgain').textContent = prev[RATING.AGAIN];
+          document.querySelector('#lblHard').textContent = prev[RATING.HARD];
+          document.querySelector('#lblGood').textContent = prev[RATING.GOOD];
+          document.querySelector('#srsStats').textContent =
+            `状态=${simState.srsState || 'new'} · S=${simState.stability || 0} · D=${simState.difficulty ?? 5} · reps=${simState.reps || 0} · lapses=${simState.lapses || 0}`;
+        }
+
+        function grade(rating) {
+          simState = computeNextSrs(simState, rating, simNow);
+          simNow = new Date(simState.due_at);
+          renderSrs();
+        }
+
+        document.querySelector('#btnAgain').addEventListener('click', () => grade(RATING.AGAIN));
+        document.querySelector('#btnHard').addEventListener('click', () => grade(RATING.HARD));
+        document.querySelector('#btnGood').addEventListener('click', () => grade(RATING.GOOD));
+        document.querySelector('#resetSrs').addEventListener('click', () => {
+          simState = {};
+          simNow = new Date(REF_NOW);
+          renderSrs();
+        });
+        renderSrs();
+      }
+
+      init().catch(err => {
+        document.querySelector('#idempotentBadge').textContent = `加载失败: ${err.message}`;
+      });
+    </script>
+  </body>
+</html>
