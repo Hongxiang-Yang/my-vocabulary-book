@@ -6,16 +6,25 @@
     <meta name="color-scheme" content="light dark">
     <meta name="theme-color" content="#f6f7f9" media="(prefers-color-scheme: light)">
     <meta name="theme-color" content="#101216" media="(prefers-color-scheme: dark)">
+    <meta name="apple-mobile-web-app-capable" content="yes">
+    <meta name="mobile-web-app-capable" content="yes">
+    <meta name="apple-mobile-web-app-title" content="语料本">
+    <meta name="apple-mobile-web-app-status-bar-style" content="default">
     <title>Hongxiang Vocabulary</title>
+    <link rel="manifest" href="./manifest.webmanifest">
     <link rel="icon" href="./favicon.svg" type="image/svg+xml">
+    <link rel="icon" type="image/png" sizes="32x32" href="./icons/favicon-32.png">
+    <link rel="apple-touch-icon" sizes="180x180" href="./icons/apple-touch-icon.png">
+    <link rel="apple-touch-icon" sizes="167x167" href="./icons/apple-touch-icon-167.png">
+    <link rel="apple-touch-icon" sizes="152x152" href="./icons/apple-touch-icon-152.png">
     <link rel="stylesheet" href="./style.css">
   </head>
   <body>
     <div class="shell">
       <header class="topbar">
         <a class="brand" href="./" id="brandHome" aria-label="返回 Today">
-          <img src="./favicon.svg" alt="" width="26" height="26" aria-hidden="true">
-          <span>Vocabulary</span>
+          <img src="./icons/apple-touch-icon.png" alt="" width="28" height="28" aria-hidden="true">
+          <span>语料本</span>
         </a>
         <div class="topbar-actions">
           <span id="syncBadge" class="sync-badge" role="status" aria-live="polite">连接中…</span>
@@ -24,9 +33,6 @@
               <path d="M11 5 6 9H2v6h4l5 4V5Z"></path>
               <path d="M15.5 8.5a5 5 0 0 1 0 7"></path>
             </svg>
-          </button>
-          <button id="themeBtn" class="icon-btn text-btn" type="button" aria-label="切换主题" title="主题（跟随系统/浅色/深色/纸感）">
-            系统
           </button>
         </div>
       </header>
@@ -39,10 +45,9 @@
           <div class="skeleton skel-eyebrow"></div>
           <div class="skeleton skel-title"></div>
           <div class="skeleton skel-btn"></div>
-          <div class="skeleton skel-chart"></div>
         </section>
 
-        <!-- View A: Today Home -->
+        <!-- Tab 1: Today Home (serene, no chart clutter) -->
         <section id="viewToday" class="view" hidden aria-labelledby="todayHeading">
           <div class="hero-card">
             <div class="hero-meta-row">
@@ -63,108 +68,89 @@
             <button id="startBtn" class="primary-cta" type="button">开始今日复习</button>
             <button id="extraFromHomeBtn" class="ghost-cta" type="button" hidden>再加 5 个积压词</button>
           </div>
-
-          <section class="forecast-card" aria-labelledby="forecastTitle">
-            <div class="forecast-head">
-              <h2 id="forecastTitle">未来 7 天到期分摊</h2>
-              <span class="forecast-cap-label">上限 10 词 / 天</span>
-            </div>
-
-            <div class="forecast-chart-wrap">
-              <div id="capLine" class="cap-line" aria-hidden="true"></div>
-              <div id="forecastBars" class="forecast-bars" role="list"></div>
-            </div>
-
-            <div class="forecast-legend" aria-hidden="true">
-              <span><i class="dot scheduled"></i>当日安排（≤10）</span>
-              <span><i class="dot deferred"></i>顺延积压</span>
-              <span><i class="dot cap"></i>上限 10</span>
-            </div>
-            <p id="forecastCaption" class="forecast-caption"></p>
-          </section>
-
-          <footer class="today-footer">
-            <span id="libraryFootnote">个人语料库 — 词</span>
-            <button id="refreshBtn" class="link-btn" type="button">刷新</button>
-          </footer>
         </section>
 
-        <!-- View B: Single Context Card Review -->
-        <section id="viewReview" class="view" hidden aria-label="语境卡复习">
+        <!-- Focus View: Context Card Review with Touch Swipe -->
+        <section id="viewReview" class="view review-view" hidden aria-label="语境卡复习">
           <div class="review-header">
             <button id="backTodayBtn" class="link-btn" type="button">← Today</button>
             <span id="reviewCounter" class="review-counter">1 / 10</span>
-            <span id="reviewMetaHint" class="review-hint">Space 翻卡</span>
+            <span id="reviewMetaHint" class="review-hint">左忘 · 右记</span>
           </div>
           <div class="progress-track slim" role="progressbar" aria-valuemin="0" aria-valuemax="10" aria-valuenow="1" id="reviewProgressBar">
             <div id="reviewProgressFill" class="progress-fill" style="width: 10%;"></div>
           </div>
 
-          <article id="flashcard" class="flashcard" aria-live="polite">
-            <div class="card-top">
-              <div class="card-badges">
-                <span id="contextBadge" class="ctx-badge placeholder">暂无原句 · 可补充</span>
-                <span id="flagBadge" class="ctx-badge flag" hidden>释义待核对</span>
-              </div>
-              <button id="cardSpeakBtn" class="icon-btn speak-btn" type="button" aria-label="朗读单词">
-                <svg viewBox="0 0 24 24" aria-hidden="true">
-                  <path d="M11 5 6 9H2v6h4l5 4V5Z"></path>
-                  <path d="M15.5 8.5a5 5 0 0 1 0 7"></path>
-                  <path d="M19 5a10 10 0 0 1 0 14"></path>
-                </svg>
-              </button>
-            </div>
+          <div class="card-stage">
+            <article id="flashcard" class="flashcard" aria-live="polite">
+              <div id="swipeLeftHint" class="swipe-pill left" aria-hidden="true">忘了 · 明天</div>
+              <div id="swipeRightHint" class="swipe-pill right" aria-hidden="true">记得</div>
 
-            <!-- Front -->
-            <div id="cardFront" class="card-face card-front" role="button" tabindex="0" aria-label="点击翻卡查看释义">
-              <div id="frontWord" class="card-word">—</div>
-              <div id="frontContextWrap" class="context-box">
-                <p id="frontContext" class="context-sentence"></p>
-                <p id="frontContextHint" class="context-empty-hint" hidden>暂无原句，先凭印象回忆释义；翻卡后可补一句阅读原句。</p>
-              </div>
-              <p class="flip-cue">轻点卡片或按 Space 显示释义</p>
-            </div>
-
-            <!-- Back -->
-            <div id="cardBack" class="card-face card-back" hidden>
-              <div class="back-head">
-                <strong id="backWord" class="back-word">—</strong>
-                <span id="backPhoneticPos" class="back-meta"></span>
-              </div>
-
-              <p id="backShortMeaning" class="short-meaning"></p>
-
-              <div id="collocationsWrap" class="collocations" hidden>
-                <span class="mini-label">常用搭配</span>
-                <ul id="collocationsList"></ul>
-              </div>
-
-              <div class="back-context">
-                <div class="back-context-head">
-                  <span class="mini-label">语境句</span>
-                  <button id="editContextToggle" class="link-btn small" type="button">编辑原句 / 备注</button>
+              <div class="card-top">
+                <div class="card-badges">
+                  <span id="contextBadge" class="ctx-badge" hidden>原句</span>
+                  <button id="quickAddContextBtn" class="quiet-add-btn" type="button" hidden>+ 补原句</button>
+                  <span id="flagBadge" class="ctx-badge flag" hidden>释义待核对</span>
                 </div>
-                <p id="backContextText" class="context-recap"></p>
-                <p id="backNoteText" class="note-recap" hidden></p>
+                <button id="cardSpeakBtn" class="icon-btn speak-btn" type="button" aria-label="朗读单词">
+                  <svg viewBox="0 0 24 24" aria-hidden="true">
+                    <path d="M11 5 6 9H2v6h4l5 4V5Z"></path>
+                    <path d="M15.5 8.5a5 5 0 0 1 0 7"></path>
+                    <path d="M19 5a10 10 0 0 1 0 14"></path>
+                  </svg>
+                </button>
               </div>
 
-              <form id="editContextForm" class="edit-form" hidden>
-                <label for="editSentenceInput">原句（保存后标记为“原句”）</label>
-                <textarea id="editSentenceInput" rows="3" placeholder="粘贴你在论文或阅读中遇到的那句话…"></textarea>
-                <label for="editNoteInput">学术写作 / 收藏备注（可选）</label>
-                <input id="editNoteInput" type="text" placeholder="为什么收藏、常用语境或辨析">
-                <div class="edit-actions">
-                  <button id="saveContextBtn" class="small-primary" type="submit">保存</button>
-                  <button id="cancelContextBtn" class="small-ghost" type="button">取消</button>
+              <!-- Front (quiet when no context sentence exists) -->
+              <div id="cardFront" class="card-face card-front" role="button" tabindex="0" aria-label="点击翻卡查看释义">
+                <div id="frontWord" class="card-word">—</div>
+                <div id="frontContextWrap" class="context-box" hidden>
+                  <p id="frontContext" class="context-sentence"></p>
                 </div>
-              </form>
+                <p class="flip-cue">轻点翻卡</p>
+              </div>
 
-              <details id="fullDetailBox" class="full-details">
-                <summary>详细释义</summary>
-                <pre id="fullTranslation" class="full-translation"></pre>
-              </details>
-            </div>
-          </article>
+              <!-- Back -->
+              <div id="cardBack" class="card-face card-back" hidden>
+                <div class="back-head">
+                  <strong id="backWord" class="back-word">—</strong>
+                  <span id="backPhoneticPos" class="back-meta"></span>
+                </div>
+
+                <p id="backShortMeaning" class="short-meaning"></p>
+
+                <div id="collocationsWrap" class="collocations" hidden>
+                  <span class="mini-label">常用搭配</span>
+                  <ul id="collocationsList"></ul>
+                </div>
+
+                <div id="backContextSection" class="back-context">
+                  <div class="back-context-head">
+                    <span id="backContextLabel" class="mini-label">语境句</span>
+                    <button id="editContextToggle" class="link-btn small" type="button">+ 补原句</button>
+                  </div>
+                  <p id="backContextText" class="context-recap" hidden></p>
+                  <p id="backNoteText" class="note-recap" hidden></p>
+                </div>
+
+                <form id="editContextForm" class="edit-form" hidden>
+                  <label for="editSentenceInput">原句（保存后标记为“原句”）</label>
+                  <textarea id="editSentenceInput" rows="3" placeholder="粘贴论文或阅读中遇到的那句话…"></textarea>
+                  <label for="editNoteInput">备注（可选）</label>
+                  <input id="editNoteInput" type="text" placeholder="为什么收藏、常用搭配或辨析">
+                  <div class="edit-actions">
+                    <button id="saveContextBtn" class="small-primary" type="submit">保存</button>
+                    <button id="cancelContextBtn" class="small-ghost" type="button">取消</button>
+                  </div>
+                </form>
+
+                <details id="fullDetailBox" class="full-details">
+                  <summary>详细释义</summary>
+                  <pre id="fullTranslation" class="full-translation"></pre>
+                </details>
+              </div>
+            </article>
+          </div>
 
           <div id="reviewActions" class="action-dock">
             <button id="flipBtn" class="primary-cta" type="button">显示释义</button>
@@ -182,10 +168,11 @@
                 <small id="intGood">4天后</small>
               </button>
             </div>
+            <p id="swipeTip" class="swipe-tip" hidden>可左右滑卡片快速评分（左忘 / 右记）</p>
           </div>
         </section>
 
-        <!-- View C: Session Complete / End Page -->
+        <!-- Completion / End Page -->
         <section id="viewComplete" class="view" hidden aria-labelledby="completeHeading">
           <div class="complete-card">
             <div class="done-icon" aria-hidden="true">✓</div>
@@ -212,7 +199,7 @@
           </div>
         </section>
 
-        <!-- View D: Empty State -->
+        <!-- Empty State -->
         <section id="viewEmpty" class="view" hidden aria-labelledby="emptyHeading">
           <div class="complete-card">
             <h1 id="emptyHeading" class="complete-title">今日暂无待复习词</h1>
@@ -220,8 +207,139 @@
             <button id="emptyRefreshBtn" class="primary-cta" type="button">刷新词库</button>
           </div>
         </section>
+
+        <!-- Tab 2: Capture (Stage 4 preview shell) -->
+        <section id="viewCapture" class="view" hidden aria-labelledby="captureHeading">
+          <div class="panel-card">
+            <h1 id="captureHeading" class="section-title">收藏</h1>
+            <p class="section-sub">粘贴句子自动高亮生词并连同原句入库，将在<strong>阶段 ④</strong> 上线。</p>
+            <p class="quiet-hint">目前复习时可点击卡片角落的 <strong>+ 补原句</strong>，提前沉淀你读到的论文原句。</p>
+          </div>
+        </section>
+
+        <!-- Tab 3: Library (lightweight searchable view) -->
+        <section id="viewLibrary" class="view" hidden aria-labelledby="libraryHeading">
+          <div class="library-head">
+            <h1 id="libraryHeading" class="section-title">词库 <span id="libraryTotalCount" class="count-pill">0</span></h1>
+            <input id="librarySearch" class="search-input" type="search" placeholder="搜索单词或释义…">
+            <div class="chip-row" role="group" aria-label="词库筛选">
+              <button class="filter-chip active" type="button" data-lib-filter="all">全部</button>
+              <button class="filter-chip" type="button" data-lib-filter="learning">学习中</button>
+              <button class="filter-chip" type="button" data-lib-filter="mastered_check">长间隔</button>
+              <button class="filter-chip" type="button" data-lib-filter="needs_check">待核对</button>
+            </div>
+          </div>
+          <div id="libraryList" class="library-list" aria-live="polite"></div>
+        </section>
+
+        <!-- Tab 4: Me / Settings (quiet 7-day line, daily limit, theme, sync, PWA info) -->
+        <section id="viewMe" class="view" hidden aria-labelledby="meHeading">
+          <h1 id="meHeading" class="section-title">我的</h1>
+
+          <div class="settings-card">
+            <div class="setting-row">
+              <div>
+                <strong>每日复习上限</strong>
+                <small>积压词自动顺延，不堆在首页</small>
+              </div>
+              <select id="dailyLimitSelect" aria-label="每日复习上限">
+                <option value="10">10 词</option>
+                <option value="15">15 词</option>
+                <option value="20">20 词</option>
+                <option value="30">30 词</option>
+              </select>
+            </div>
+
+            <div class="setting-row">
+              <div>
+                <strong>外观主题</strong>
+                <small>默认跟随系统深浅色</small>
+              </div>
+              <select id="themeSelect" aria-label="外观主题">
+                <option value="system">跟随系统</option>
+                <option value="light">浅色</option>
+                <option value="dark">深色</option>
+                <option value="paper">纸感</option>
+              </select>
+            </div>
+
+            <div class="setting-row">
+              <div>
+                <strong>发音</strong>
+                <small>点击喇叭朗读单词</small>
+              </div>
+              <input id="soundCheckbox" class="toggle-switch" type="checkbox" aria-label="启用发音">
+            </div>
+          </div>
+
+          <div class="settings-card">
+            <div class="setting-row">
+              <div>
+                <strong>同步与离线</strong>
+                <small id="meSyncDetail">检查连接中…</small>
+              </div>
+              <button id="meRefreshBtn" class="small-ghost" type="button">刷新</button>
+            </div>
+
+            <div class="setting-row">
+              <div>
+                <strong>本地 V2 备份</strong>
+                <small>导出当前设备完整记录为 JSON</small>
+              </div>
+              <button id="exportJsonBtn" class="small-ghost" type="button">导出</button>
+            </div>
+
+            <div class="setting-row">
+              <div>
+                <strong>离线应用（PWA）</strong>
+                <small id="pwaStatusText">正在注册离线缓存…</small>
+              </div>
+            </div>
+
+            <div id="fixtureResetRow" class="setting-row" hidden>
+              <div>
+                <strong>演示数据缓存</strong>
+                <small>仅影响 ?fixture=1 演示模式</small>
+              </div>
+              <button id="resetFixtureBtn" class="small-ghost" type="button">重置</button>
+            </div>
+          </div>
+
+          <p id="meForecastLine" class="me-quiet-line"></p>
+          <p class="me-quiet-line">iPhone 安装：用 Safari 打开 → 分享 → 添加到主屏幕（独立窗口打开，离线可用）。</p>
+        </section>
       </main>
     </div>
+
+    <!-- Bottom 4-Tab Navigation (mobile fixed bottom; desktop centered top/bottom pill; hidden in review focus mode) -->
+    <nav id="bottomNav" class="bottom-nav" aria-label="主导航" hidden>
+      <button class="nav-tab active" type="button" data-tab="today" aria-current="page">
+        <svg viewBox="0 0 24 24" aria-hidden="true">
+          <circle cx="12" cy="12" r="9"></circle>
+          <path d="M12 7v5l3 2"></path>
+        </svg>
+        <span>Today</span>
+      </button>
+      <button class="nav-tab" type="button" data-tab="capture">
+        <svg viewBox="0 0 24 24" aria-hidden="true">
+          <path d="M12 5v14M5 12h14"></path>
+        </svg>
+        <span>收藏</span>
+      </button>
+      <button class="nav-tab" type="button" data-tab="library">
+        <svg viewBox="0 0 24 24" aria-hidden="true">
+          <path d="M4 6h16M4 12h16M4 18h10"></path>
+        </svg>
+        <span>词库</span>
+      </button>
+      <button class="nav-tab" type="button" data-tab="me">
+        <svg viewBox="0 0 24 24" aria-hidden="true">
+          <circle cx="12" cy="8" r="4"></circle>
+          <path d="M5 20c0-3.5 3.1-6 7-6s7 2.5 7 6"></path>
+        </svg>
+        <span>我的</span>
+      </button>
+    </nav>
 
     <script type="module" src="./src/app.js"></script>
   </body>

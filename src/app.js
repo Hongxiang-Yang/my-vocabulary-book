@@ -17,6 +17,7 @@ import {
   isDueOnDay,
   compareDuePriority,
   previewIntervals,
+  ratingFromSwipe,
 } from './srs.js';
 import { migrateRecords } from './migrate.js';
 import {
@@ -27,7 +28,6 @@ import {
 } from './sync.js';
 import {
   fetchDictionaryContext,
-  formatContextSourceBadge,
   highlightTargetInSentence,
   readContextCache,
   writeContextCache,
@@ -41,45 +41,61 @@ const KEYS = {
   RECORDS: `${STORAGE_PREFIX}-records`,
   SNAPSHOT: `${STORAGE_PREFIX}-today-snapshot`,
   PENDING: `${STORAGE_PREFIX}-pending-actions`,
+  DAILY_LIMIT: 'hv-v2-daily-limit',
   THEME: 'hv-v2-theme',
   SOUND: 'hv-v2-sound',
 };
-
-const THEME_CYCLE = ['system', 'light', 'dark', 'paper'];
-const THEME_LABELS = { system: '系统', light: '浅色', dark: '深色', paper: '纸感' };
 
 const state = {
   records: [],
   snapshot: null,
   pendingActions: readJson(KEYS.PENDING, []),
   contextCache: readContextCache(),
-  view: 'loading', // loading | today | review | complete | empty
+  dailyLimit: readDailyLimit(),
+  tab: 'today', // today | capture | library | me
+  view: 'loading', // loading | today | review | complete | empty | capture | library | me
+  libQuery: '',
+  libFilter: 'all',
   isFlipped: false,
   isEditingContext: false,
-  selectedForecastIdx: 0,
+  isGradingTransition: false,
   soundEnabled: readSound(),
   theme: localStorage.getItem(KEYS.THEME) || 'system',
   backendV2Ready: false,
   isOnline: navigator.onLine,
   isSyncing: false,
+  pwaStatus: '未启用',
   activeAudio: null,
-  lastEnrichKey: '',
   bannerMessage: '',
   bannerTone: 'warn',
+};
+
+const swipeState = {
+  active: false,
+  pointerId: null,
+  startX: 0,
+  startY: 0,
+  dx: 0,
+  lockedHorizontal: false,
 };
 
 const $ = id => document.getElementById(id);
 
 const els = {
+  brandHome: $('brandHome'),
   syncBadge: $('syncBadge'),
   soundBtn: $('soundBtn'),
-  themeBtn: $('themeBtn'),
   statusBanner: $('statusBanner'),
+  bottomNav: $('bottomNav'),
+  navTabs: [...document.querySelectorAll('.nav-tab')],
   viewLoading: $('viewLoading'),
   viewToday: $('viewToday'),
   viewReview: $('viewReview'),
   viewComplete: $('viewComplete'),
   viewEmpty: $('viewEmpty'),
+  viewCapture: $('viewCapture'),
+  viewLibrary: $('viewLibrary'),
+  viewMe: $('viewMe'),
   studyDayLabel: $('studyDayLabel'),
   streakChip: $('streakChip'),
   todayHeading: $('todayHeading'),
@@ -90,23 +106,22 @@ const els = {
   homeProgressText: $('homeProgressText'),
   startBtn: $('startBtn'),
   extraFromHomeBtn: $('extraFromHomeBtn'),
-  capLine: $('capLine'),
-  forecastBars: $('forecastBars'),
-  forecastCaption: $('forecastCaption'),
-  libraryFootnote: $('libraryFootnote'),
-  refreshBtn: $('refreshBtn'),
   backTodayBtn: $('backTodayBtn'),
   reviewCounter: $('reviewCounter'),
   reviewProgressBar: $('reviewProgressBar'),
   reviewProgressFill: $('reviewProgressFill'),
+  flashcard: $('flashcard'),
+  swipeLeftHint: $('swipeLeftHint'),
+  swipeRightHint: $('swipeRightHint'),
   contextBadge: $('contextBadge'),
+  quickAddContextBtn: $('quickAddContextBtn'),
   flagBadge: $('flagBadge'),
   cardSpeakBtn: $('cardSpeakBtn'),
   cardFront: $('cardFront'),
   cardBack: $('cardBack'),
   frontWord: $('frontWord'),
+  frontContextWrap: $('frontContextWrap'),
   frontContext: $('frontContext'),
-  frontContextHint: $('frontContextHint'),
   backWord: $('backWord'),
   backPhoneticPos: $('backPhoneticPos'),
   backShortMeaning: $('backShortMeaning'),
@@ -123,6 +138,7 @@ const els = {
   fullTranslation: $('fullTranslation'),
   flipBtn: $('flipBtn'),
   gradeRow: $('gradeRow'),
+  swipeTip: $('swipeTip'),
   intAgain: $('intAgain'),
   intHard: $('intHard'),
   intGood: $('intGood'),
@@ -134,41 +150,82 @@ const els = {
   completeExtraBtn: $('completeExtraBtn'),
   emptySub: $('emptySub'),
   emptyRefreshBtn: $('emptyRefreshBtn'),
-  brandHome: $('brandHome'),
+  libraryTotalCount: $('libraryTotalCount'),
+  librarySearch: $('librarySearch'),
+  libraryFilterChips: [...document.querySelectorAll('[data-lib-filter]')],
+  libraryList: $('libraryList'),
+  dailyLimitSelect: $('dailyLimitSelect'),
+  themeSelect: $('themeSelect'),
+  soundCheckbox: $('soundCheckbox'),
+  meSyncDetail: $('meSyncDetail'),
+  meRefreshBtn: $('meRefreshBtn'),
+  exportJsonBtn: $('exportJsonBtn'),
+  pwaStatusText: $('pwaStatusText'),
+  fixtureResetRow: $('fixtureResetRow'),
+  resetFixtureBtn: $('resetFixtureBtn'),
+  meForecastLine: $('meForecastLine'),
 };
 
 applyTheme(state.theme);
-updateSoundBtn();
+els.themeSelect.value = state.theme;
+els.dailyLimitSelect.value = String(state.dailyLimit);
+els.fixtureResetRow.hidden = !FIXTURE_MODE;
+updateSoundUI();
 bindEvents();
+registerServiceWorker();
 bootstrap();
 
 function bindEvents() {
   els.brandHome.addEventListener('click', e => {
     e.preventDefault();
-    goHome();
+    switchTab('today');
   });
 
-  els.themeBtn.addEventListener('click', () => {
-    const next = THEME_CYCLE[(THEME_CYCLE.indexOf(state.theme) + 1) % THEME_CYCLE.length];
-    state.theme = next;
-    localStorage.setItem(KEYS.THEME, next);
-    applyTheme(next);
+  els.navTabs.forEach(tabBtn => {
+    tabBtn.addEventListener('click', () => switchTab(tabBtn.dataset.tab));
   });
 
-  els.soundBtn.addEventListener('click', () => {
-    state.soundEnabled = !state.soundEnabled;
-    localStorage.setItem(KEYS.SOUND, String(state.soundEnabled));
-    updateSoundBtn();
-    if (!state.soundEnabled) stopAudio();
+  els.soundBtn.addEventListener('click', () => toggleSound(!state.soundEnabled));
+  els.soundCheckbox.addEventListener('change', () => toggleSound(els.soundCheckbox.checked));
+
+  els.themeSelect.addEventListener('change', () => {
+    state.theme = els.themeSelect.value;
+    localStorage.setItem(KEYS.THEME, state.theme);
+    applyTheme(state.theme);
+  });
+
+  els.dailyLimitSelect.addEventListener('change', () => {
+    state.dailyLimit = Number(els.dailyLimitSelect.value || DAILY_LIMIT_DEFAULT);
+    localStorage.setItem(KEYS.DAILY_LIMIT, String(state.dailyLimit));
+    if (state.snapshot) {
+      state.snapshot.dailyLimit = state.dailyLimit;
+      persistState();
+    }
+    render();
   });
 
   els.startBtn.addEventListener('click', () => startSession());
   els.extraFromHomeBtn.addEventListener('click', () => addExtraBacklogWords(5));
   els.completeExtraBtn.addEventListener('click', () => addExtraBacklogWords(5));
-  els.completeHomeBtn.addEventListener('click', () => goHome());
-  els.backTodayBtn.addEventListener('click', () => goHome());
-  els.refreshBtn.addEventListener('click', () => refreshFromSource(false));
+  els.completeHomeBtn.addEventListener('click', () => switchTab('today'));
+  els.backTodayBtn.addEventListener('click', () => switchTab('today'));
   els.emptyRefreshBtn.addEventListener('click', () => refreshFromSource(false));
+  els.meRefreshBtn.addEventListener('click', () => refreshFromSource(false));
+
+  els.exportJsonBtn.addEventListener('click', () => exportBackupJson());
+  els.resetFixtureBtn.addEventListener('click', () => resetFixtureCache());
+
+  els.librarySearch.addEventListener('input', () => {
+    state.libQuery = els.librarySearch.value.trim().toLowerCase();
+    renderLibrary();
+  });
+  els.libraryFilterChips.forEach(chip => {
+    chip.addEventListener('click', () => {
+      state.libFilter = chip.dataset.libFilter;
+      els.libraryFilterChips.forEach(c => c.classList.toggle('active', c === chip));
+      renderLibrary();
+    });
+  });
 
   els.cardFront.addEventListener('click', () => flipCard());
   els.cardFront.addEventListener('keydown', e => {
@@ -179,27 +236,17 @@ function bindEvents() {
   });
   els.flipBtn.addEventListener('click', () => flipCard());
 
-  els.gradeRow.querySelectorAll('[data-rating]').forEach(btn => {
-    btn.addEventListener('click', () => gradeCurrent(Number(btn.dataset.rating)));
-  });
-
-  els.cardSpeakBtn.addEventListener('click', e => {
+  els.quickAddContextBtn.addEventListener('click', e => {
     e.stopPropagation();
-    const rec = currentWordRecord();
-    if (rec) speakWord(rec.word);
+    openInlineEditor(true);
   });
 
   els.editContextToggle.addEventListener('click', () => {
-    const rec = currentWordRecord();
-    if (!rec) return;
-    state.isEditingContext = !state.isEditingContext;
     if (state.isEditingContext) {
-      els.editSentenceInput.value = rec.context_sentence || '';
-      els.editNoteInput.value = rec.note || '';
-      els.editContextForm.hidden = false;
-      els.editSentenceInput.focus();
-    } else {
+      state.isEditingContext = false;
       els.editContextForm.hidden = true;
+    } else {
+      openInlineEditor(false);
     }
   });
 
@@ -213,13 +260,25 @@ function bindEvents() {
     saveInlineContext();
   });
 
+  els.gradeRow.querySelectorAll('[data-rating]').forEach(btn => {
+    btn.addEventListener('click', () => gradeCurrent(Number(btn.dataset.rating)));
+  });
+
+  els.cardSpeakBtn.addEventListener('click', e => {
+    e.stopPropagation();
+    const rec = currentWordRecord();
+    if (rec) speakWord(rec.word);
+  });
+
+  bindSwipeGestures();
+
   document.addEventListener('keydown', e => {
     if (state.view !== 'review') return;
     const tag = document.activeElement?.tagName;
-    if (tag === 'INPUT' || tag === 'TEXTAREA') return;
+    if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
 
     if (e.key === 'Escape') {
-      goHome();
+      switchTab('today');
       return;
     }
     if (!state.isFlipped && (e.key === ' ' || e.key === 'Enter')) {
@@ -235,25 +294,144 @@ function bindEvents() {
 
   window.addEventListener('online', () => {
     state.isOnline = true;
-    renderSyncBadge();
-    if (!FIXTURE_MODE) flushQueue();
+    renderSyncUI();
+    if (!FIXTURE_MODE) void flushQueue();
   });
 
   window.addEventListener('offline', () => {
     state.isOnline = false;
-    renderSyncBadge();
+    renderSyncUI();
   });
 }
 
+function bindSwipeGestures() {
+  const card = els.flashcard;
+  const threshold = 88;
+
+  card.addEventListener('pointerdown', e => {
+    if (state.view !== 'review' || !state.isFlipped || state.isEditingContext || state.isGradingTransition) return;
+    if (e.target.closest('button, input, textarea, summary, pre')) return;
+    swipeState.active = true;
+    swipeState.pointerId = e.pointerId;
+    swipeState.startX = e.clientX;
+    swipeState.startY = e.clientY;
+    swipeState.dx = 0;
+    swipeState.lockedHorizontal = false;
+  });
+
+  card.addEventListener('pointermove', e => {
+    if (!swipeState.active || e.pointerId !== swipeState.pointerId) return;
+    const dx = e.clientX - swipeState.startX;
+    const dy = e.clientY - swipeState.startY;
+
+    if (!swipeState.lockedHorizontal) {
+      if (Math.abs(dy) > 12 && Math.abs(dy) > Math.abs(dx)) {
+        resetSwipe();
+        return;
+      }
+      if (Math.abs(dx) > 10 && Math.abs(dx) > Math.abs(dy)) {
+        swipeState.lockedHorizontal = true;
+        card.classList.add('dragging');
+        card.setPointerCapture?.(e.pointerId);
+      } else {
+        return;
+      }
+    }
+
+    swipeState.dx = dx;
+    const reduced = window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
+    const rot = reduced ? 0 : Math.max(-9, Math.min(9, dx / 22));
+    card.style.transform = reduced ? '' : `translateX(${dx}px) rotate(${rot}deg)`;
+
+    const ratio = Math.min(1, Math.abs(dx) / threshold);
+    els.swipeLeftHint.style.opacity = dx < -12 ? String(ratio) : '0';
+    els.swipeRightHint.style.opacity = dx > 12 ? String(ratio) : '0';
+    card.classList.toggle('swiping-left', dx < -24);
+    card.classList.toggle('swiping-right', dx > 24);
+  });
+
+  const endHandler = e => {
+    if (!swipeState.active || e.pointerId !== swipeState.pointerId) return;
+    const dx = swipeState.dx;
+    const rating = swipeState.lockedHorizontal ? ratingFromSwipe(dx, threshold) : null;
+    if (rating !== null) {
+      animateSwipeOutAndGrade(rating);
+    } else {
+      resetSwipe();
+    }
+  };
+
+  card.addEventListener('pointerup', endHandler);
+  card.addEventListener('pointercancel', endHandler);
+}
+
+function animateSwipeOutAndGrade(rating) {
+  const reduced = window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
+  swipeState.active = false;
+  swipeState.lockedHorizontal = false;
+  els.flashcard.classList.remove('dragging', 'swiping-left', 'swiping-right');
+  els.swipeLeftHint.style.opacity = '0';
+  els.swipeRightHint.style.opacity = '0';
+
+  if (reduced) {
+    els.flashcard.style.transform = '';
+    gradeCurrent(rating);
+    return;
+  }
+
+  state.isGradingTransition = true;
+  els.flashcard.style.transform = '';
+  els.flashcard.classList.add(rating === RATING.AGAIN ? 'exit-left' : 'exit-right');
+  window.setTimeout(() => {
+    els.flashcard.classList.remove('exit-left', 'exit-right');
+    state.isGradingTransition = false;
+    gradeCurrent(rating);
+  }, 170);
+}
+
+function resetSwipe() {
+  swipeState.active = false;
+  swipeState.pointerId = null;
+  swipeState.dx = 0;
+  swipeState.lockedHorizontal = false;
+  els.flashcard.classList.remove('dragging', 'swiping-left', 'swiping-right');
+  els.flashcard.style.transform = '';
+  els.swipeLeftHint.style.opacity = '0';
+  els.swipeRightHint.style.opacity = '0';
+}
+
+function registerServiceWorker() {
+  if (!('serviceWorker' in navigator)) {
+    state.pwaStatus = '当前浏览器不支持 Service Worker';
+    return;
+  }
+  const isLocal = location.hostname === 'localhost' || location.hostname === '127.0.0.1';
+  if (location.protocol !== 'https:' && !isLocal) {
+    state.pwaStatus = '需 HTTPS 才可启用离线缓存';
+    return;
+  }
+  navigator.serviceWorker.register('./sw.js', { scope: './' })
+    .then(reg => {
+      state.pwaStatus = reg.active ? '离线缓存已就绪（hv-shell-v3）' : '离线缓存安装中…';
+      if (reg.waiting) {
+        state.pwaStatus = '检测到新版本，刷新页面生效';
+      }
+      renderMe();
+    })
+    .catch(() => {
+      state.pwaStatus = '离线缓存注册失败';
+      renderMe();
+    });
+}
+
 async function bootstrap() {
-  // Load persistent local cache first (no 6h expiry so offline review always works)
   const cachedRecords = readJson(KEYS.RECORDS, []);
   const cachedSnapshot = readJson(KEYS.SNAPSHOT, null);
 
   if (cachedRecords.length) {
     state.records = cachedRecords;
     state.snapshot = buildTodaySnapshot(state.records, cachedSnapshot, {
-      dailyLimit: DAILY_LIMIT_DEFAULT,
+      dailyLimit: state.dailyLimit,
       timeZone: STUDY_TIMEZONE,
       rolloverHour: STUDY_ROLLOVER_HOUR,
     });
@@ -272,7 +450,7 @@ async function refreshFromSource(silent) {
       const data = await resp.json();
       if (!state.records.length) {
         const migrated = migrateRecords(data.records || [], {
-          dailyLimit: DAILY_LIMIT_DEFAULT,
+          dailyLimit: state.dailyLimit,
           timeZone: STUDY_TIMEZONE,
           rolloverHour: STUDY_ROLLOVER_HOUR,
         });
@@ -280,12 +458,14 @@ async function refreshFromSource(silent) {
         state.snapshot = migrated.todaySnapshot;
       } else {
         state.snapshot = buildTodaySnapshot(state.records, state.snapshot, {
-          dailyLimit: DAILY_LIMIT_DEFAULT,
+          dailyLimit: state.dailyLimit,
         });
       }
       persistState();
-      setBanner('当前为脱敏演示数据（?fixture=1），进度仅存本地演示缓存。', 'warn');
-      state.view = state.snapshot.wordIds.length ? 'today' : 'empty';
+      setBanner('当前为脱敏演示数据（?fixture=1），进度仅存本地。', 'warn');
+      if (state.tab === 'today' && state.view !== 'review') {
+        state.view = state.snapshot.wordIds.length ? 'today' : 'empty';
+      }
       render();
       void enrichTodayContexts();
     } catch (err) {
@@ -297,11 +477,9 @@ async function refreshFromSource(silent) {
 
   try {
     const serverRecords = await fetchRemoteRecords();
-    const hasExistingV2 = state.records.length > 0;
-
-    if (!hasExistingV2) {
+    if (!state.records.length) {
       const migrated = migrateRecords(serverRecords, {
-        dailyLimit: DAILY_LIMIT_DEFAULT,
+        dailyLimit: state.dailyLimit,
         timeZone: STUDY_TIMEZONE,
         rolloverHour: STUDY_ROLLOVER_HOUR,
       });
@@ -309,11 +487,11 @@ async function refreshFromSource(silent) {
       state.snapshot = migrated.todaySnapshot;
     } else {
       const reconciled = reconcileServerRecords(state.records, serverRecords, state.pendingActions, {
-        dailyLimit: DAILY_LIMIT_DEFAULT,
+        dailyLimit: state.dailyLimit,
       });
       state.records = reconciled.records;
       state.snapshot = buildTodaySnapshot(state.records, state.snapshot, {
-        dailyLimit: DAILY_LIMIT_DEFAULT,
+        dailyLimit: state.dailyLimit,
         timeZone: STUDY_TIMEZONE,
         rolloverHour: STUDY_ROLLOVER_HOUR,
       });
@@ -331,7 +509,7 @@ async function refreshFromSource(silent) {
     if (!silent || !state.records.length) {
       setBanner(
         state.records.length
-          ? `离线或网络异常，已使用本地缓存继续复习（待同步 ${state.pendingActions.length} 条）。`
+          ? `离线中，已加载本地缓存继续复习（待同步 ${state.pendingActions.length} 条）。`
           : `暂时无法拉取词库：${err.message}`,
         state.records.length ? 'warn' : 'error',
       );
@@ -383,7 +561,7 @@ async function probeBackendV2() {
   } catch {
     state.backendV2Ready = false;
   }
-  renderSyncBadge();
+  renderSyncUI();
   if (state.backendV2Ready && state.pendingActions.length) {
     void flushQueue();
   }
@@ -422,11 +600,18 @@ async function enrichTodayContexts() {
   }
 }
 
-function goHome() {
+function switchTab(tab) {
   stopAudio();
+  resetSwipe();
+  state.tab = tab;
   state.isFlipped = false;
   state.isEditingContext = false;
-  state.view = state.snapshot?.wordIds?.length ? 'today' : 'empty';
+
+  if (tab === 'today') {
+    state.view = state.snapshot?.wordIds?.length ? 'today' : 'empty';
+  } else {
+    state.view = tab;
+  }
   render();
 }
 
@@ -437,17 +622,32 @@ function startSession() {
     render();
     return;
   }
+  state.tab = 'today';
   state.isFlipped = false;
   state.isEditingContext = false;
   state.view = 'review';
+  resetSwipe();
   render();
 }
 
 function flipCard() {
-  // Never record a review on flip (fixes legacy V1 Reveal bug)
   if (state.isFlipped) return;
   state.isFlipped = true;
   renderReviewCard();
+}
+
+function openInlineEditor(flipFirst) {
+  const rec = currentWordRecord();
+  if (!rec) return;
+  if (flipFirst && !state.isFlipped) {
+    state.isFlipped = true;
+  }
+  state.isEditingContext = true;
+  renderReviewCard();
+  els.editSentenceInput.value = rec.context_sentence || '';
+  els.editNoteInput.value = rec.note || '';
+  els.editContextForm.hidden = false;
+  els.editSentenceInput.focus();
 }
 
 function gradeCurrent(rating) {
@@ -499,6 +699,7 @@ function gradeCurrent(rating) {
 
   state.isFlipped = false;
   state.isEditingContext = false;
+  resetSwipe();
   persistState();
 
   if (!remainingWordIds().length) {
@@ -538,7 +739,7 @@ function saveInlineContext() {
   els.editContextForm.hidden = true;
   persistState();
   renderReviewCard();
-  renderSyncBadge();
+  renderSyncUI();
 }
 
 function addExtraBacklogWords(count) {
@@ -560,19 +761,16 @@ function addExtraBacklogWords(count) {
 
 async function flushQueue() {
   if (FIXTURE_MODE || !state.backendV2Ready || !state.isOnline || state.isSyncing || !state.pendingActions.length) {
-    renderSyncBadge();
+    renderSyncUI();
     return;
   }
 
   state.isSyncing = true;
-  renderSyncBadge();
+  renderSyncUI();
   const batch = state.pendingActions.slice(0, 10);
 
   try {
-    const res = await postGasAction(API_URL, {
-      action: 'batch',
-      items: batch,
-    });
+    const res = await postGasAction(API_URL, { action: 'batch', items: batch });
     if (res?.ok && Array.isArray(res.results)) {
       const ackIds = res.results
         .filter(item => item?.ok || item?.duplicate)
@@ -582,11 +780,41 @@ async function flushQueue() {
       persistState();
     }
   } catch {
-    // Keep offline queue untouched for retry on next online event
+    // Keep offline queue untouched for retry on reconnect
   } finally {
     state.isSyncing = false;
-    renderSyncBadge();
+    renderSyncUI();
   }
+}
+
+function exportBackupJson() {
+  const payload = {
+    exportedAt: new Date().toISOString(),
+    schemaVersion: SCHEMA_VERSION,
+    mode: FIXTURE_MODE ? 'fixture' : 'live-local',
+    records: state.records,
+  };
+  const blob = new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = `hongxiang-vocab-v2-${new Date().toISOString().slice(0, 10)}.json`;
+  a.click();
+  URL.revokeObjectURL(url);
+}
+
+function resetFixtureCache() {
+  if (!FIXTURE_MODE) return;
+  localStorage.removeItem(KEYS.RECORDS);
+  localStorage.removeItem(KEYS.SNAPSHOT);
+  localStorage.removeItem(KEYS.PENDING);
+  state.records = [];
+  state.snapshot = null;
+  state.pendingActions = [];
+  state.tab = 'today';
+  state.view = 'loading';
+  render();
+  void refreshFromSource(false);
 }
 
 function remainingWordIds() {
@@ -612,23 +840,42 @@ function availableBacklogCount() {
 }
 
 function render() {
+  const inReview = state.view === 'review';
+  document.body.classList.toggle('in-review', inReview);
+
   els.viewLoading.hidden = state.view !== 'loading';
   els.viewToday.hidden = state.view !== 'today';
   els.viewReview.hidden = state.view !== 'review';
   els.viewComplete.hidden = state.view !== 'complete';
   els.viewEmpty.hidden = state.view !== 'empty';
+  els.viewCapture.hidden = state.view !== 'capture';
+  els.viewLibrary.hidden = state.view !== 'library';
+  els.viewMe.hidden = state.view !== 'me';
 
-  renderSyncBadge();
-  renderBanner();
+  els.bottomNav.hidden = state.view === 'loading' || inReview;
+  els.navTabs.forEach(btn => {
+    const active = btn.dataset.tab === state.tab;
+    btn.classList.toggle('active', active);
+    if (active) {
+      btn.setAttribute('aria-current', 'page');
+    } else {
+      btn.removeAttribute('aria-current');
+    }
+  });
+
+  renderSyncUI();
+  els.statusBanner.hidden = !state.bannerMessage;
+  els.statusBanner.textContent = state.bannerMessage;
+  els.statusBanner.dataset.tone = state.bannerTone;
 
   if (state.view === 'today') renderToday();
   if (state.view === 'review') renderReviewCard();
   if (state.view === 'complete') renderComplete();
+  if (state.view === 'library') renderLibrary();
+  if (state.view === 'me') renderMe();
   if (state.view === 'empty') {
     const next = findNextUpcomingReview(state.records);
-    els.emptySub.textContent = next
-      ? `下次到期：${next.label}（${next.count} 个词）`
-      : '词库中暂无已排期词条。';
+    els.emptySub.textContent = next ? `下次到期：${next.label}（${next.count} 词）` : '词库中暂无已排期词条。';
   }
 }
 
@@ -652,7 +899,7 @@ function renderToday() {
     els.extraFromHomeBtn.textContent = `再加 ${Math.min(5, extraAvail)} 个积压词`;
   } else {
     els.todayHeading.textContent = `今天 ${remaining} 个词`;
-    els.todaySubtitle.textContent = `约 ${estMinutes} 分钟 · 上限 ${DAILY_LIMIT_DEFAULT} 词 / 天`;
+    els.todaySubtitle.textContent = `约 ${estMinutes} 分钟`;
     els.startBtn.textContent = doneToday > 0 ? '继续今日复习' : '开始今日复习';
     els.extraFromHomeBtn.hidden = true;
   }
@@ -663,104 +910,60 @@ function renderToday() {
   els.homeProgressBar.setAttribute('aria-valuemax', String(totalToday));
   els.homeProgressBar.setAttribute('aria-valuenow', String(doneToday));
   els.homeProgressText.textContent = `${doneToday} / ${totalToday}`;
-
-  els.libraryFootnote.textContent = `个人语料库 ${state.records.length} 词`;
-  renderForecast();
-}
-
-function renderForecast() {
-  const plan = computeFuture7DaysPlan(state.records, new Date(), {
-    dailyLimit: DAILY_LIMIT_DEFAULT,
-    timeZone: STUDY_TIMEZONE,
-    rolloverHour: STUDY_ROLLOVER_HOUR,
-  });
-
-  const maxPool = Math.max(DAILY_LIMIT_DEFAULT, ...plan.map(d => d.pool));
-  const chartHeightPx = 98;
-  const barBaseOffsetPx = 21; // .f-day height (16px) + .f-col gap (5px)
-  const capBottomPx = Math.round((DAILY_LIMIT_DEFAULT / maxPool) * chartHeightPx) + barBaseOffsetPx;
-  els.capLine.style.bottom = `${capBottomPx}px`;
-
-  els.forecastBars.innerHTML = plan.map((day, idx) => {
-    const schedPx = day.scheduled ? Math.max(6, Math.round((day.scheduled / maxPool) * chartHeightPx)) : 2;
-    const deferPx = day.deferred ? Math.max(5, Math.round((day.deferred / maxPool) * chartHeightPx)) : 0;
-    const dayLabel = idx === 0 ? '今天' : day.dayKey.slice(5);
-    const sel = idx === state.selectedForecastIdx ? 'selected' : '';
-    const todayCls = idx === 0 ? 'today' : '';
-
-    return `
-      <button class="f-col ${todayCls} ${sel}" type="button" role="listitem" data-idx="${idx}"
-        aria-label="${dayLabel}：安排 ${day.scheduled} 词，顺延 ${day.deferred} 词">
-        <span class="f-num">
-          ${day.scheduled}
-          ${day.deferred ? `<span class="plus">+${day.deferred}</span>` : ''}
-        </span>
-        <div class="f-stack">
-          <div class="f-sched" style="height:${schedPx}px"></div>
-          ${deferPx ? `<div class="f-defer" style="height:${deferPx}px"></div>` : ''}
-        </div>
-        <span class="f-day">${dayLabel}</span>
-      </button>
-    `;
-  }).join('');
-
-  els.forecastBars.querySelectorAll('.f-col').forEach(btn => {
-    btn.addEventListener('click', () => {
-      state.selectedForecastIdx = Number(btn.dataset.idx);
-      renderForecast();
-    });
-  });
-
-  const chosen = plan[state.selectedForecastIdx] || plan[0];
-  const chosenLabel = state.selectedForecastIdx === 0 ? '今天' : chosen.dayKey.slice(5);
-  els.forecastCaption.textContent = chosen.deferred > 0
-    ? `${chosenLabel}：到期 ${chosen.rawDue}${chosen.carriedIn ? ` + 顺延 ${chosen.carriedIn}` : ''} → 安排 ${chosen.scheduled} 词，${chosen.deferred} 词顺延至次日。`
-    : `${chosenLabel}：到期 ${chosen.rawDue}${chosen.carriedIn ? ` + 顺延 ${chosen.carriedIn}` : ''} → 全部安排 ${chosen.scheduled} 词，无顺延。`;
 }
 
 function renderReviewCard() {
   const rec = currentWordRecord();
   if (!rec) {
     state.view = 'complete';
-    renderComplete();
+    render();
     return;
   }
 
   const total = state.snapshot.wordIds.length;
   const currentNum = Math.min(total, state.snapshot.completedIds.length + 1);
   const pct = total ? Math.round(((currentNum - 1) / total) * 100) : 0;
+  const hasSentence = Boolean(rec.context_sentence && rec.context_sentence.trim());
 
   els.reviewCounter.textContent = `${currentNum} / ${total}`;
   els.reviewProgressFill.style.width = `${pct}%`;
   els.reviewProgressBar.setAttribute('aria-valuemax', String(total));
   els.reviewProgressBar.setAttribute('aria-valuenow', String(currentNum));
 
-  els.contextBadge.textContent = formatContextSourceBadge(rec.context_source);
-  els.contextBadge.className = `ctx-badge ${rec.context_source || 'placeholder'}`;
+  // Quiet empty-context behavior: show badge only when sentence exists; otherwise subtle "+ 补原句"
+  if (hasSentence) {
+    els.contextBadge.hidden = false;
+    els.contextBadge.textContent = rec.context_source === 'user' ? '原句' : '词典例句';
+    els.contextBadge.className = `ctx-badge ${rec.context_source || 'dictionary'}`;
+    els.quickAddContextBtn.hidden = true;
+  } else {
+    els.contextBadge.hidden = true;
+    els.quickAddContextBtn.hidden = state.isFlipped;
+  }
   els.flagBadge.hidden = rec.dataFlag !== 'needs_check';
 
   els.cardFront.hidden = state.isFlipped;
   els.cardBack.hidden = !state.isFlipped;
   els.flipBtn.hidden = state.isFlipped;
   els.gradeRow.hidden = !state.isFlipped;
+  els.swipeTip.hidden = !state.isFlipped;
 
   if (!state.isFlipped) {
     els.frontWord.textContent = rec.word;
-    if (rec.context_sentence) {
-      els.frontContext.hidden = false;
-      els.frontContextHint.hidden = true;
+    if (hasSentence) {
+      els.frontContextWrap.hidden = false;
       renderHighlightedText(els.frontContext, rec.context_sentence, rec.word);
     } else {
-      els.frontContext.hidden = true;
-      els.frontContextHint.hidden = false;
+      els.frontContextWrap.hidden = true;
+      els.frontContext.textContent = '';
     }
     return;
   }
 
-  // Back side
+  // Back
   els.backWord.textContent = rec.word;
   els.backPhoneticPos.textContent = [rec.phonetic, rec.pos].filter(Boolean).join(' · ');
-  els.backShortMeaning.textContent = rec.short_meaning || '暂无简短释义，请展开详细释义。';
+  els.backShortMeaning.textContent = rec.short_meaning || '展开下方查看详细释义';
 
   if (Array.isArray(rec.collocations) && rec.collocations.length) {
     els.collocationsWrap.hidden = false;
@@ -770,10 +973,13 @@ function renderReviewCard() {
     els.collocationsList.innerHTML = '';
   }
 
-  if (rec.context_sentence) {
+  els.editContextToggle.textContent = hasSentence ? '编辑原句' : '+ 补原句';
+  if (hasSentence) {
+    els.backContextText.hidden = false;
     renderHighlightedText(els.backContextText, rec.context_sentence, rec.word);
   } else {
-    els.backContextText.textContent = '暂无原句，点击右上角可补一句阅读原句。';
+    els.backContextText.hidden = true;
+    els.backContextText.textContent = '';
   }
 
   if (rec.note) {
@@ -794,6 +1000,8 @@ function renderReviewCard() {
   els.intAgain.textContent = previews[RATING.AGAIN];
   els.intHard.textContent = previews[RATING.HARD];
   els.intGood.textContent = previews[RATING.GOOD];
+  els.swipeLeftHint.textContent = `忘了 · ${previews[RATING.AGAIN]}`;
+  els.swipeRightHint.textContent = `记得 · ${previews[RATING.GOOD]}`;
 }
 
 function renderComplete() {
@@ -806,47 +1014,95 @@ function renderComplete() {
   els.lapsedCount.textContent = String(lapsed);
   els.nextMeetingLabel.textContent = next ? next.label : '待定';
   els.completeSub.textContent = next
-    ? `下次见面：${next.label} ${next.count} 词（每日上限 10 词分摊）`
+    ? `下次见面：${next.label} ${next.count} 词（每日上限 ${state.dailyLimit} 词分摊）`
     : '今日队列已清空。';
 
   els.completeExtraBtn.hidden = extraAvail === 0;
   els.completeExtraBtn.textContent = `再加 ${Math.min(5, extraAvail)} 个积压词`;
 }
 
-function renderSyncBadge() {
+function renderLibrary() {
+  const filtered = state.records.filter(rec => {
+    const matchFilter = (
+      state.libFilter === 'all'
+      || (state.libFilter === 'learning' && rec.srsState !== 'mastered_check')
+      || (state.libFilter === 'mastered_check' && rec.srsState === 'mastered_check')
+      || (state.libFilter === 'needs_check' && rec.dataFlag === 'needs_check')
+    );
+    if (!matchFilter) return false;
+    if (!state.libQuery) return true;
+    const hay = `${rec.word} ${rec.short_meaning} ${rec.context_sentence}`.toLowerCase();
+    return hay.includes(state.libQuery);
+  });
+
+  els.libraryTotalCount.textContent = String(filtered.length);
+  if (!filtered.length) {
+    els.libraryList.innerHTML = '<div class="lib-empty">没有匹配的词条。</div>';
+    return;
+  }
+
+  els.libraryList.innerHTML = filtered.map(rec => {
+    const tagClass = rec.dataFlag === 'needs_check' ? 'needs_check' : rec.srsState;
+    const tagText = rec.dataFlag === 'needs_check'
+      ? '待核对'
+      : rec.srsState === 'mastered_check'
+        ? '长间隔'
+        : rec.srsState === 'new'
+          ? '新词'
+          : '复习中';
+    return `
+      <div class="lib-item">
+        <div class="lib-main">
+          <strong>${escapeHtml(rec.word)}</strong>
+          <small>${escapeHtml(rec.short_meaning || rec.translation || '')}</small>
+        </div>
+        <span class="lib-tag ${tagClass}">${tagText}</span>
+      </div>
+    `;
+  }).join('');
+}
+
+function renderMe() {
+  els.dailyLimitSelect.value = String(state.dailyLimit);
+  els.pwaStatusText.textContent = state.pwaStatus;
+
+  const plan = computeFuture7DaysPlan(state.records, new Date(), {
+    dailyLimit: state.dailyLimit,
+    timeZone: STUDY_TIMEZONE,
+    rolloverHour: STUDY_ROLLOVER_HOUR,
+  });
+  const total7 = plan.reduce((acc, d) => acc + d.rawDue, 0);
+  const tomorrow = plan[1];
+  els.meForecastLine.textContent = tomorrow
+    ? `未来 7 天约 ${total7} 词到期（明天新增 ${tomorrow.rawDue} 词，按每日上限 ${state.dailyLimit} 词顺延分摊）。`
+    : '';
+}
+
+function renderSyncUI() {
+  let badge = '本地 V2 · 后端待部署';
+  let tone = '';
+  let detail = '仅保存在当前设备（待部署 Code.gs 完成 ping 实测后开启跨设备同步）';
+
   if (FIXTURE_MODE) {
-    els.syncBadge.textContent = '演示数据';
-    els.syncBadge.dataset.tone = 'warn';
-    return;
+    badge = '演示数据';
+    tone = 'warn';
+    detail = '演示模式（?fixture=1），不写入真实词库';
+  } else if (!state.isOnline) {
+    badge = `离线可用 · 队列 ${state.pendingActions.length}`;
+    tone = 'warn';
+    detail = `离线中：可继续复习已缓存队列，恢复网络后自动补传（${state.pendingActions.length} 条）`;
+  } else if (state.isSyncing) {
+    badge = '同步中…';
+    detail = '正在提交待同步队列…';
+  } else if (state.backendV2Ready) {
+    badge = state.pendingActions.length ? `待同步 ${state.pendingActions.length}` : 'V2 已连接';
+    tone = state.pendingActions.length ? 'warn' : 'ok';
+    detail = `V2 后端已连通 · 待同步 ${state.pendingActions.length} 条`;
   }
-  if (!state.isOnline) {
-    els.syncBadge.textContent = `离线 · 队列 ${state.pendingActions.length}`;
-    els.syncBadge.dataset.tone = 'warn';
-    return;
-  }
-  if (state.isSyncing) {
-    els.syncBadge.textContent = '同步中…';
-    els.syncBadge.dataset.tone = '';
-    return;
-  }
-  if (state.backendV2Ready) {
-    els.syncBadge.textContent = state.pendingActions.length ? `待同步 ${state.pendingActions.length}` : 'V2 已连接';
-    els.syncBadge.dataset.tone = state.pendingActions.length ? 'warn' : 'ok';
-    return;
-  }
-  els.syncBadge.textContent = '本地 V2 · 后端待部署';
-  els.syncBadge.dataset.tone = '';
-}
 
-function renderBanner() {
-  els.statusBanner.hidden = !state.bannerMessage;
-  els.statusBanner.textContent = state.bannerMessage;
-  els.statusBanner.dataset.tone = state.bannerTone;
-}
-
-function setBanner(msg, tone = 'warn') {
-  state.bannerMessage = msg;
-  state.bannerTone = tone;
+  els.syncBadge.textContent = badge;
+  els.syncBadge.dataset.tone = tone;
+  if (els.meSyncDetail) els.meSyncDetail.textContent = detail;
 }
 
 function renderHighlightedText(el, sentence, targetWord) {
@@ -884,7 +1140,7 @@ async function speakWord(word) {
       await audio.play();
       return;
     } catch {
-      // Fall through to speech synthesis
+      // Fallback to speechSynthesis
     }
   }
 
@@ -904,6 +1160,26 @@ function stopAudio() {
   }
   if ('speechSynthesis' in window) {
     window.speechSynthesis.cancel();
+  }
+}
+
+function toggleSound(enabled) {
+  state.soundEnabled = Boolean(enabled);
+  localStorage.setItem(KEYS.SOUND, String(state.soundEnabled));
+  updateSoundUI();
+  if (!state.soundEnabled) stopAudio();
+}
+
+function updateSoundUI() {
+  els.soundBtn.setAttribute('aria-pressed', String(state.soundEnabled));
+  els.soundCheckbox.checked = state.soundEnabled;
+}
+
+function applyTheme(theme) {
+  if (theme === 'system') {
+    delete document.documentElement.dataset.theme;
+  } else {
+    document.documentElement.dataset.theme = theme;
   }
 }
 
@@ -933,17 +1209,9 @@ function extractMetaSlice(rec) {
   };
 }
 
-function applyTheme(theme) {
-  if (theme === 'system') {
-    delete document.documentElement.dataset.theme;
-  } else {
-    document.documentElement.dataset.theme = theme;
-  }
-  els.themeBtn.textContent = THEME_LABELS[theme] || '系统';
-}
-
-function updateSoundBtn() {
-  els.soundBtn.setAttribute('aria-pressed', String(state.soundEnabled));
+function setBanner(msg, tone = 'warn') {
+  state.bannerMessage = msg;
+  state.bannerTone = tone;
 }
 
 function persistState() {
@@ -952,8 +1220,13 @@ function persistState() {
     localStorage.setItem(KEYS.SNAPSHOT, JSON.stringify(state.snapshot));
     localStorage.setItem(KEYS.PENDING, JSON.stringify(state.pendingActions));
   } catch {
-    setBanner('浏览器存储空间不足，请导出备份。', 'error');
+    setBanner('浏览器存储空间不足，请前往「我的」导出备份。', 'error');
   }
+}
+
+function readDailyLimit() {
+  const n = Number(localStorage.getItem(KEYS.DAILY_LIMIT) || DAILY_LIMIT_DEFAULT);
+  return [10, 15, 20, 30].includes(n) ? n : DAILY_LIMIT_DEFAULT;
 }
 
 function readJson(key, fallback) {
