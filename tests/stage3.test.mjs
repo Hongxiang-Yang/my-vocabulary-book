@@ -8,8 +8,8 @@ const ROOT = resolve(new URL('..', import.meta.url).pathname);
 
 test('manifest.webmanifest is valid standalone PWA config with existing PNG icons', () => {
   const manifest = JSON.parse(readFileSync(resolve(ROOT, 'manifest.webmanifest'), 'utf8'));
-  assert.equal(manifest.name, 'Hongxiang Vocabulary');
-  assert.equal(manifest.short_name, '语料本');
+  assert.equal(manifest.name, '单词书');
+  assert.equal(manifest.short_name, '单词书');
   assert.equal(manifest.display, 'standalone');
   assert.ok(Array.isArray(manifest.icons) && manifest.icons.length >= 3);
 

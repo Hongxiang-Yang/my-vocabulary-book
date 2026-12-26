@@ -35,8 +35,8 @@
    git push origin main
    ```
 3. 等待约 1 分钟，打开 GitHub Pages 线上地址，确认：
-   - 刷新后加载莫兰迪深墨青「书→对话气泡」图标。
-   - **「我的 → 离线应用（PWA）」**显示 **`离线缓存已就绪（hv-shell-v4）`**。
+   - 刷新后加载纯黑白「打开书 → 纯白三点对话气泡」图标。
+   - **「我的 → 离线应用（PWA）」**显示 **`离线缓存已就绪（hv-shell-v5）`**。
    - 首次加载自动执行 V1 → V2 幂等迁移，111 词零丢失、`mastered` 词不回涌 Today。
    - 可前往 **「词库 → 缺语境」**点击 **「补齐例句」**，分批拉取真实例句。
 
@@ -45,9 +45,9 @@
 ## 第三步：iPhone Safari「添加到主屏幕」安装与自检
 
 1. **必须使用 Safari**（不要用微信或 Chrome 内置浏览器）打开 GitHub Pages 站点（HTTPS）。
-2. 等待首页数据加载完（确认「我的 → 离线应用」显示 `hv-shell-v4`）。
+2. 等待首页数据加载完（确认「我的 → 离线应用」显示 `hv-shell-v5`）。
 3. 点击底部正中 **「分享」** 按钮 → 下滑选择 **「添加到主屏幕」**。
-4. 确认名称为 **`语料本`**，图标预览为深墨青底 + 浅灰米色书页 + 雾杏色三点对话气泡（`180×180` [apple-touch-icon.png](file:///home/antigravity/Hongxiang-Yang/my-vocabulary-book/icons/apple-touch-icon.png)）→ 点右上角 **「添加」**。
+4. 确认名称为 **`单词书`**，图标预览为纯黑底 + 纯白书页 + 纯白三点对话气泡（`180×180` [apple-touch-icon.png](file:///home/antigravity/Hongxiang-Yang/my-vocabulary-book/icons/apple-touch-icon.png)）→ 点右上角 **「添加」**。
 5. 从主屏幕图标打开 App，完成 4 项快速自检：
    - [ ] 以独立全屏窗口打开，无 Safari 地址栏，底部四栏导航避开 Home Indicator。
    - [ ] 开启飞行模式冷启动：仍能秒开并正常翻卡、左右滑评分（队列暂存本地，关闭飞行模式后自动补传）。

@@ -5,12 +5,12 @@
     <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
     <meta name="color-scheme" content="light dark">
     <meta name="theme-color" content="#f6f7f9" media="(prefers-color-scheme: light)">
-    <meta name="theme-color" content="#1f3131" media="(prefers-color-scheme: dark)">
+    <meta name="theme-color" content="#101216" media="(prefers-color-scheme: dark)">
     <meta name="apple-mobile-web-app-capable" content="yes">
     <meta name="mobile-web-app-capable" content="yes">
-    <meta name="apple-mobile-web-app-title" content="语料本">
+    <meta name="apple-mobile-web-app-title" content="单词书">
     <meta name="apple-mobile-web-app-status-bar-style" content="default">
-    <title>Hongxiang Vocabulary</title>
+    <title>单词书</title>
     <link rel="manifest" href="./manifest.webmanifest">
     <link rel="icon" href="./favicon.svg" type="image/svg+xml">
     <link rel="icon" type="image/png" sizes="32x32" href="./icons/favicon-32.png">
@@ -23,8 +23,8 @@
     <div class="shell">
       <header class="topbar">
         <a class="brand" href="./" id="brandHome" aria-label="返回 Today">
-          <img src="./icons/apple-touch-icon.png" alt="" width="28" height="28" aria-hidden="true">
-          <span>语料本</span>
+          <img src="./icons/apple-touch-icon.png" alt="单词书" width="28" height="28">
+          <span>单词书</span>
         </a>
         <div class="topbar-actions">
           <span id="syncBadge" class="sync-badge" role="status" aria-live="polite">连接中…</span>
@@ -107,7 +107,7 @@
                 <div id="frontContextWrap" class="context-box" hidden>
                   <p id="frontContext" class="context-sentence"></p>
                 </div>
-                <p class="flip-cue">轻点翻卡</p>
+                <p class="flip-cue">轻点翻面</p>
               </div>
 
               <!-- Back -->
@@ -155,8 +155,7 @@
             </article>
           </div>
 
-          <div id="reviewActions" class="action-dock">
-            <button id="flipBtn" class="primary-cta" type="button">显示释义</button>
+          <div id="reviewActions" class="action-dock" hidden>
             <div id="gradeRow" class="grade-row" hidden>
               <button class="grade-btn again" type="button" data-rating="1">
                 <span class="grade-title">忘了</span>
@@ -277,7 +276,7 @@
 
             <div id="manualFeedback" class="capture-feedback" role="status" aria-live="polite" hidden></div>
 
-            <button id="manualSaveBtn" class="primary-cta" type="submit" disabled>保存到语料本</button>
+            <button id="manualSaveBtn" class="primary-cta" type="submit" disabled>保存到单词书</button>
           </form>
         </section>
 

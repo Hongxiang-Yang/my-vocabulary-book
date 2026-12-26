@@ -10,16 +10,25 @@ import { extractMetaFromRecord } from '../src/schema.js';
 
 const ROOT = resolve(new URL('..', import.meta.url).pathname);
 
-test('Morandi dark palette theme_color matches #1f3131 and legacy dev files removed', () => {
+test('B&W logo palette, restored blue UI theme, 单词书 name, hv-shell-v5, and no flipBtn', () => {
   const manifest = JSON.parse(readFileSync(resolve(ROOT, 'manifest.webmanifest'), 'utf8'));
-  assert.equal(manifest.background_color, '#1f3131');
-  assert.equal(manifest.theme_color, '#1f3131');
+  assert.equal(manifest.background_color, '#000000');
+  assert.equal(manifest.theme_color, '#000000');
+  assert.equal(manifest.name, '单词书');
+  assert.equal(manifest.short_name, '单词书');
 
   const html = readFileSync(resolve(ROOT, 'index.html'), 'utf8');
-  assert.ok(html.includes('content="#1f3131"'));
+  assert.ok(html.includes('content="#101216"'));
+  assert.ok(html.includes('<title>单词书</title>'));
+  assert.ok(!html.includes('id="flipBtn"'), 'Duplicate 显示释义 button must be removed');
+  assert.ok(!html.includes('语料本'), 'Old app name 语料本 must be replaced with 单词书');
+
+  const css = readFileSync(resolve(ROOT, 'style.css'), 'utf8');
+  assert.ok(css.includes('--accent: #0b6bcb;'));
+  assert.ok(css.includes('--accent: #4c9aff;'));
 
   const sw = readFileSync(resolve(ROOT, 'sw.js'), 'utf8');
-  assert.ok(sw.includes("hv-shell-v4"));
+  assert.ok(sw.includes('hv-shell-v5'));
   assert.ok(sw.includes('en.wiktionary.org'));
   assert.ok(sw.includes('api.tatoeba.org'));
 

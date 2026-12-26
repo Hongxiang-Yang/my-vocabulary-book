@@ -143,7 +143,7 @@ const els = {
   cancelContextBtn: $('cancelContextBtn'),
   fullDetailBox: $('fullDetailBox'),
   fullTranslation: $('fullTranslation'),
-  flipBtn: $('flipBtn'),
+  reviewActions: $('reviewActions'),
   gradeRow: $('gradeRow'),
   swipeTip: $('swipeTip'),
   intAgain: $('intAgain'),
@@ -311,7 +311,6 @@ function bindEvents() {
   els.cardFront.addEventListener('keydown', e => {
     if (e.key === ' ' || e.key === 'Enter') { e.preventDefault(); flipCard(); }
   });
-  els.flipBtn.addEventListener('click', () => flipCard());
   els.quickAddContextBtn.addEventListener('click', e => { e.stopPropagation(); openInlineEditor(true); });
   els.editContextToggle.addEventListener('click', () => {
     if (state.isEditingContext) {
@@ -436,7 +435,7 @@ function registerServiceWorker() {
   if (location.protocol !== 'https:' && !isLocal) { state.pwaStatus = '需 HTTPS 才可启用离线缓存'; return; }
   navigator.serviceWorker.register('./sw.js', { scope: './' })
     .then(reg => {
-      state.pwaStatus = reg.active ? '离线缓存已就绪（hv-shell-v4）' : '离线缓存安装中…';
+      state.pwaStatus = reg.active ? '离线缓存已就绪（hv-shell-v5）' : '离线缓存安装中…';
       if (reg.waiting) state.pwaStatus = '检测到新版本，刷新页面生效';
       renderMe();
     })
@@ -1434,7 +1433,7 @@ function renderReviewCard() {
 
   els.cardFront.hidden = state.isFlipped;
   els.cardBack.hidden = !state.isFlipped;
-  els.flipBtn.hidden = state.isFlipped;
+  els.reviewActions.hidden = !state.isFlipped;
   els.gradeRow.hidden = !state.isFlipped;
   els.swipeTip.hidden = !state.isFlipped;
 

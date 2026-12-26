@@ -1,15 +1,15 @@
 {
   "id": "./",
-  "name": "Hongxiang Vocabulary",
-  "short_name": "语料本",
-  "description": "面向学术阅读与写作的个人语料本与间隔重复复习",
+  "name": "单词书",
+  "short_name": "单词书",
+  "description": "个人单词书与间隔重复复习",
   "lang": "zh-CN",
   "start_url": "./",
   "scope": "./",
   "display": "standalone",
   "orientation": "portrait",
-  "background_color": "#1f3131",
-  "theme_color": "#1f3131",
+  "background_color": "#000000",
+  "theme_color": "#000000",
   "categories": ["education", "productivity", "books"],
   "icons": [
     {
