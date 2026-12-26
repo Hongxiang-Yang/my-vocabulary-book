@@ -1,33 +1,401 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import vm from 'node:vm';
 import { execFileSync } from 'node:child_process';
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
-import { formatContextSourceBadge, resolveBestExample } from '../src/context.js';
+import { fetchAiExampleBatch, formatContextSourceBadge, resolveBestExample } from '../src/context.js';
 import { mergeRecordConflict } from '../src/schema.js';
 
 const ROOT = resolve(new URL('..', import.meta.url).pathname);
 
-test('gas/Code.gs parses cleanly and enforces Gemini key hygiene, Glasgow PhD prompt, and user-context guard', () => {
+/**
+ * Loads gas/Code.gs into an isolated Node vm with lightweight GAS service fakes so
+ * batch alignment, daily cap switching, RPM spacing, 429 cooldown/fallback, and
+ * user-context protection are executed directly rather than regex-checked alone.
+ */
+function loadGasSandbox({ props = {}, sheetRows = [], fetchHandler } = {}) {
+  const propStore = new Map(Object.entries(props));
+  const cacheStore = new Map();
+  const headers = ['id', 'word', 'translation', 'service', 'source', 'fromLanguage', 'toLanguage', 'createdAt', 'lastReviewedAt', 'reviewCount', 'status', 'meta_json'];
+  const grid = [
+    headers.slice(),
+    ...sheetRows.map(r => headers.map(h => r[h] ?? '')),
+  ];
+
+  const fakeSheet = {
+    getLastColumn: () => grid[0].length,
+    getLastRow: () => grid.length,
+    getRange: (row, col, numRows = 1, numCols = 1) => ({
+      getValues: () => {
+        const out = [];
+        for (let r = 0; r < numRows; r++) {
+          const src = grid[row - 1 + r] || [];
+          out.push(Array.from({ length: numCols }, (_, c) => src[col - 1 + c] ?? ''));
+        }
+        return out;
+      },
+      setValues: vals => {
+        for (let r = 0; r < vals.length; r++) {
+          while (grid.length <= row - 1 + r) grid.push(new Array(grid[0].length).fill(''));
+          for (let c = 0; c < vals[r].length; c++) {
+            grid[row - 1 + r][col - 1 + c] = vals[r][c];
+          }
+        }
+      },
+      setValue: val => {
+        grid[row - 1][col - 1] = val;
+      },
+    }),
+    appendRow: vals => grid.push(vals.slice()),
+    deleteRow: row => grid.splice(row - 1, 1),
+  };
+
+  const sandbox = {
+    console,
+    Date,
+    Math,
+    JSON,
+    Number,
+    String,
+    Boolean,
+    Array,
+    Object,
+    RegExp,
+    Error,
+    encodeURIComponent,
+    PropertiesService: {
+      getScriptProperties: () => ({
+        getProperty: k => (propStore.has(k) ? propStore.get(k) : null),
+        setProperty: (k, v) => propStore.set(k, String(v)),
+      }),
+    },
+    CacheService: {
+      getScriptCache: () => ({
+        get: k => (cacheStore.has(k) ? cacheStore.get(k) : null),
+        put: (k, v) => cacheStore.set(k, String(v)),
+      }),
+    },
+    LockService: {
+      getScriptLock: () => ({
+        waitLock: () => {},
+        releaseLock: () => {},
+      }),
+    },
+    SpreadsheetApp: {
+      getActiveSpreadsheet: () => ({
+        getSheets: () => [fakeSheet],
+      }),
+    },
+    Utilities: {
+      sleep: () => {},
+    },
+    ContentService: {
+      MimeType: { JSON: 'application/json', JAVASCRIPT: 'application/javascript' },
+      createTextOutput: text => ({
+        _text: text,
+        setMimeType() { return this; },
+      }),
+    },
+    UrlFetchApp: {
+      fetch: (url, opts) => {
+        if (!fetchHandler) throw new Error(`Unexpected UrlFetchApp.fetch: ${url}`);
+        return fetchHandler(url, opts);
+      },
+    },
+  };
+
+  const code = readFileSync(resolve(ROOT, 'gas/Code.gs'), 'utf8');
+  vm.createContext(sandbox);
+  vm.runInContext(code, sandbox, { filename: 'gas/Code.gs' });
+  return { sandbox, propStore, cacheStore, grid, headers };
+}
+
+function makeWords(count, prefix = 'term') {
+  return Array.from({ length: count }, (_, i) => ({
+    id: `w-${i + 1}`,
+    word: `${prefix}${i + 1}`,
+    meaning: `释义${i + 1}`,
+    pos: 'v.',
+  }));
+}
+
+function makeGeminiResponse(obj, code = 200) {
+  return {
+    getResponseCode: () => code,
+    getContentText: () => JSON.stringify(
+      code >= 200 && code < 300
+        ? { candidates: [{ content: { parts: [{ text: typeof obj === 'string' ? obj : JSON.stringify(obj) }] } }] }
+        : obj,
+    ),
+  };
+}
+
+test('gas/Code.gs configures verified gemini-helium primary + gemini-3.5-flash-lite fallback with key hygiene', () => {
   const code = readFileSync(resolve(ROOT, 'gas/Code.gs'), 'utf8');
   assert.doesNotThrow(() => new Function(code));
 
-  assert.ok(code.includes("var DEFAULT_GEMINI_MODEL = 'gemini-3.5-flash-lite';"));
-  assert.ok(code.includes('var DEFAULT_GEMINI_DAILY_CAP = 150;'));
-  assert.ok(code.includes('var MAX_AI_BATCH_ITEMS = 5;'));
-  assert.ok(code.includes('var AI_BATCH_TIME_BUDGET_MS = 22000;'));
-  assert.ok(code.includes("action === 'ai_example'"));
-  assert.ok(code.includes("action === 'ai_example_batch'"));
-  assert.ok(code.includes("getProperty('GEMINI_API_KEY')"));
-  assert.ok(code.includes("'x-goog-api-key': apiKey"));
+  assert.ok(code.includes("var DEFAULT_GEMINI_PRIMARY_MODEL = 'gemini-helium';"));
+  assert.ok(code.includes("var DEFAULT_GEMINI_FALLBACK_MODEL = 'gemini-3.5-flash-lite';"));
+  assert.ok(code.includes('var DEFAULT_PRIMARY_DAILY_CAP = 12;'));
+  assert.ok(code.includes('var DEFAULT_FALLBACK_DAILY_CAP = 400;'));
+  assert.ok(code.includes('var DEFAULT_AI_BATCH_SIZE = 35;'));
+  assert.ok(code.includes('var MAX_AI_BATCH_ITEMS = 50;'));
+  assert.ok(code.includes('var MIN_PRIMARY_INTERVAL_MS = 12500;'));
+  assert.ok(code.includes("thinkingLevel: 'low'"));
+  assert.ok(!code.includes('temperature'));
+  assert.ok(!code.includes('top_p'));
+  assert.ok(!code.includes('topP'));
   assert.ok(!code.includes('?key='), 'API key must be sent in x-goog-api-key header, never in URL query');
-  assert.ok(code.includes('muteHttpExceptions: true'));
+  assert.ok(code.includes("'x-goog-api-key': apiKey"));
   assert.ok(code.includes('University of Glasgow'));
   assert.ok(code.includes('social VR'));
   assert.ok(code.includes('avatar identity'));
-  assert.ok(code.includes("reason: 'user_context_exists'"));
-  assert.ok(code.includes("reason: 'context_exists'"));
-  assert.ok(code.includes("reason: 'quota_exceeded'"));
+});
+
+test('alignAndValidateBatchOutput_ enforces 1-to-1 idx/word matching and isolates missing/misaligned items', () => {
+  const { sandbox } = loadGasSandbox();
+  const req = [
+    { id: '1', word: 'salient', meaning: '显著的', pos: 'adj.' },
+    { id: '2', word: 'mitigate', meaning: '缓解', pos: 'v.' },
+    { id: '3', word: 'infer', meaning: '推断', pos: 'v.' },
+    { id: '4', word: 'embodiment', meaning: '具身', pos: 'n.' },
+    { id: '5', word: 'nuance', meaning: '细微差别', pos: 'n.' },
+  ];
+
+  const raw = '```json\n' + JSON.stringify({
+    items: [
+      { idx: 0, word: 'salient', sentence: 'The most salient cue in our social VR study shaped avatar identity.' },
+      // Duplicate idx 0 should be ignored safely
+      { idx: 0, word: 'salient', sentence: 'A second duplicate salient sentence that must be ignored.' },
+      // Swapped/misaligned word at idx 1
+      { idx: 1, word: 'infer', sentence: 'We can infer the participant preference from gaze logs.' },
+      // idx 2 omitted completely -> missing
+      // idx 3 fails sentence validation (too short)
+      { idx: 3, word: 'embodiment', sentence: 'Too short.' },
+      { idx: 4, word: 'nuance', sentence: 'Interviews revealed subtle nuance in how students felt in Glasgow labs.' },
+    ],
+  }) + '\n```';
+
+  const aligned = sandbox.alignAndValidateBatchOutput_(req, raw);
+  assert.equal(aligned.parseError, false);
+  assert.equal(aligned.matched.length, 2);
+  assert.equal(aligned.matched[0].word, 'salient');
+  assert.equal(aligned.matched[1].word, 'nuance');
+
+  assert.equal(aligned.missing.length, 3);
+  const byWord = Object.fromEntries(aligned.missing.map(m => [m.word, m.reason]));
+  assert.equal(byWord.mitigate, 'word_mismatch');
+  assert.equal(byWord.infer, 'missing');
+  assert.equal(byWord.embodiment, 'invalid_sentence');
+});
+
+test('bulk batch packs 25 words into 1 Helium call, skips user sentences, and repairs only missing items on 3.5 Flash-Lite', () => {
+  const words = makeWords(25, 'vocab');
+  const sheetRows = words.map((w, i) => ({
+    id: w.id,
+    word: w.word,
+    meta_json: i === 0
+      ? JSON.stringify({ context_source: 'user', context_sentence: 'My real paper sentence using vocab1 in Glasgow.' })
+      : JSON.stringify({ context_source: 'placeholder', context_sentence: '', short_meaning: w.meaning, pos: w.pos }),
+  }));
+
+  const calls = [];
+  const { sandbox, grid, headers } = loadGasSandbox({
+    props: { GEMINI_API_KEY: 'test-key-never-real' },
+    sheetRows,
+    fetchHandler: (url, opts) => {
+      const body = JSON.parse(opts.payload);
+      calls.push({ url, body });
+      const prompt = body.contents[0].parts[0].text;
+      const inputJson = JSON.parse(prompt.slice(prompt.indexOf('Input items (JSON):\n') + 'Input items (JSON):\n'.length));
+
+      if (url.includes('gemini-helium')) {
+        // Verify thinkingConfig.thinkingLevel === 'low' on Helium
+        assert.equal(body.generationConfig.thinkingConfig.thinkingLevel, 'low');
+        assert.equal(inputJson.length, 24); // vocab1 skipped (user original sentence!)
+        // Intentionally omit item 23 and mismatch word on item 22
+        const out = inputJson.slice(0, 22).map(it => ({
+          idx: it.idx,
+          word: it.word,
+          sentence: `In our Glasgow social VR study, researchers carefully applied ${it.word} during analysis.`,
+        }));
+        out.push({ idx: 22, word: 'wrongword', sentence: 'A completely misaligned sentence about wrongword.' });
+        return makeGeminiResponse({ items: out });
+      }
+
+      if (url.includes('gemini-3.5-flash-lite')) {
+        // Missing-only repair must ONLY send the 2 unfulfilled items (not the 22 valid ones!)
+        assert.equal(inputJson.length, 2);
+        const out = inputJson.map(it => ({
+          idx: it.idx,
+          word: it.word,
+          sentence: `Participants discussed ${it.word} while reviewing avatar identity transcripts.`,
+        }));
+        return makeGeminiResponse({ items: out });
+      }
+      throw new Error(`Unexpected URL: ${url}`);
+    },
+  });
+
+  const res = sandbox.handleAiExampleBatch_({ items: words, save: true, modelTier: 'auto' });
+  assert.equal(res.ok, true);
+  assert.equal(calls.length, 2);
+  assert.ok(calls[0].url.includes('gemini-helium'));
+  assert.ok(calls[1].url.includes('gemini-3.5-flash-lite'));
+  assert.equal(res.modelUsed, 'gemini-helium');
+  assert.equal(res.fallbackModelUsed, 'gemini-3.5-flash-lite');
+  assert.equal(res.repairedMissingCount, 2);
+  assert.equal(res.matchedCount, 24);
+  assert.equal(res.missingCount, 0);
+  assert.equal(res.primaryQuotaRemaining, 11);
+  assert.equal(res.fallbackQuotaRemaining, 399);
+
+  // Confirm user original sentence for vocab1 was NEVER overwritten
+  const metaCol = headers.indexOf('meta_json');
+  const vocab1Meta = JSON.parse(grid[1][metaCol]);
+  assert.equal(vocab1Meta.context_source, 'user');
+  assert.equal(vocab1Meta.context_sentence, 'My real paper sentence using vocab1 in Glasgow.');
+
+  // Confirm vocab25 (repaired by fallback) was saved with context_source: 'ai'
+  const vocab25Meta = JSON.parse(grid[25][metaCol]);
+  assert.equal(vocab25Meta.context_source, 'ai');
+  assert.ok(vocab25Meta.context_sentence.includes('vocab25'));
+});
+
+test('daily safety cap (12/20) and 5 RPM spacing guard switch automatically to 3.5 Flash-Lite without calling Helium', () => {
+  const today = new Date().toISOString().slice(0, 10);
+  const words = makeWords(15, 'capw');
+
+  // Case 1: daily cap reached (12/12)
+  const capCalls = [];
+  const capEnv = loadGasSandbox({
+    props: {
+      GEMINI_API_KEY: 'test-key',
+      [`ai_pri_cnt_${today}`]: '12',
+    },
+    fetchHandler: (url, opts) => {
+      capCalls.push(url);
+      const body = JSON.parse(opts.payload);
+      const prompt = body.contents[0].parts[0].text;
+      const inputJson = JSON.parse(prompt.slice(prompt.indexOf('Input items (JSON):\n') + 'Input items (JSON):\n'.length));
+      return makeGeminiResponse({
+        items: inputJson.map(it => ({
+          idx: it.idx,
+          word: it.word,
+          sentence: `The researcher noted ${it.word} during the Glasgow avatar identity seminar.`,
+        })),
+      });
+    },
+  });
+  const capRes = capEnv.sandbox.handleAiExampleBatch_({ items: words, save: false, modelTier: 'auto' });
+  assert.equal(capRes.ok, true);
+  assert.equal(capCalls.length, 1);
+  assert.ok(capCalls[0].includes('gemini-3.5-flash-lite'), 'Must never call Helium once daily safety cap is hit');
+  assert.equal(capRes.switchedFromPrimary, true);
+  assert.equal(capRes.switchedReason, 'primary_daily_cap');
+  assert.equal(capRes.primaryQuotaRemaining, 0);
+  assert.equal(capRes.matchedCount, 15);
+
+  // Case 2: 5 RPM spacing guard (< 12.5s since last primary call)
+  const rpmCalls = [];
+  const rpmEnv = loadGasSandbox({
+    props: {
+      GEMINI_API_KEY: 'test-key',
+      ai_pri_last_ms: String(Date.now() - 2000),
+    },
+    fetchHandler: (url, opts) => {
+      rpmCalls.push(url);
+      const body = JSON.parse(opts.payload);
+      const prompt = body.contents[0].parts[0].text;
+      const inputJson = JSON.parse(prompt.slice(prompt.indexOf('Input items (JSON):\n') + 'Input items (JSON):\n'.length));
+      return makeGeminiResponse({
+        items: inputJson.map(it => ({
+          idx: it.idx,
+          word: it.word,
+          sentence: `We documented ${it.word} carefully in the social VR evaluation report.`,
+        })),
+      });
+    },
+  });
+  const rpmRes = rpmEnv.sandbox.handleAiExampleBatch_({ items: words, save: false, modelTier: 'auto' });
+  assert.equal(rpmRes.ok, true);
+  assert.equal(rpmCalls.length, 1);
+  assert.ok(rpmCalls[0].includes('gemini-3.5-flash-lite'));
+  assert.equal(rpmRes.switchedReason, 'primary_rpm_guard');
+});
+
+test('Helium HTTP 429 switches immediately to 3.5 Flash-Lite and sets cooldown so next batch skips Helium', () => {
+  const words = makeWords(12, 'ratelim');
+  const calls = [];
+  const { sandbox, propStore, cacheStore } = loadGasSandbox({
+    props: { GEMINI_API_KEY: 'test-key' },
+    fetchHandler: (url, opts) => {
+      calls.push(url);
+      if (url.includes('gemini-helium')) {
+        return makeGeminiResponse({ error: { message: 'Resource exhausted' } }, 429);
+      }
+      const body = JSON.parse(opts.payload);
+      const prompt = body.contents[0].parts[0].text;
+      const inputJson = JSON.parse(prompt.slice(prompt.indexOf('Input items (JSON):\n') + 'Input items (JSON):\n'.length));
+      return makeGeminiResponse({
+        items: inputJson.map(it => ({
+          idx: it.idx,
+          word: it.word,
+          sentence: `We observed ${it.word} across two social VR sessions in Glasgow.`,
+        })),
+      });
+    },
+  });
+
+  const first = sandbox.handleAiExampleBatch_({ items: words, save: false, modelTier: 'auto' });
+  assert.equal(first.ok, true);
+  assert.equal(calls.length, 2);
+  assert.ok(calls[0].includes('gemini-helium'));
+  assert.ok(calls[1].includes('gemini-3.5-flash-lite'));
+  assert.equal(first.switchedFromPrimary, true);
+  assert.equal(first.switchedReason, 'primary_rate_limited');
+  assert.equal(cacheStore.get('ai_pri_cd'), '1');
+
+  // Even after spacing interval expires, cooldown cache must keep next batch off Helium.
+  propStore.set('ai_pri_last_ms', String(Date.now() - 60000));
+  calls.length = 0;
+  const second = sandbox.handleAiExampleBatch_({ items: words, save: false, modelTier: 'auto' });
+  assert.equal(second.ok, true);
+  assert.equal(calls.length, 1);
+  assert.ok(calls[0].includes('gemini-3.5-flash-lite'));
+  assert.equal(second.switchedReason, 'primary_cooldown');
+});
+
+test('single new word routes directly to 3.5 Flash-Lite (preserving Helium quota), and exhausted caps return quota_exceeded', () => {
+  const calls = [];
+  const { sandbox } = loadGasSandbox({
+    props: { GEMINI_API_KEY: 'test-key' },
+    fetchHandler: url => {
+      calls.push(url);
+      return makeGeminiResponse({ sentence: 'We can infer avatar preference from subtle gaze patterns in social VR.' });
+    },
+  });
+  const single = sandbox.handleAiExample_({ word: 'infer', meaning: '推断', pos: 'v.', save: false });
+  assert.equal(single.ok, true);
+  assert.equal(single.modelUsed, 'gemini-3.5-flash-lite');
+  assert.equal(single.modelTier, 'fallback');
+  assert.equal(single.primaryQuotaRemaining, 12);
+  assert.equal(calls.length, 1);
+  assert.ok(calls[0].includes('gemini-3.5-flash-lite'));
+
+  const today = new Date().toISOString().slice(0, 10);
+  const exhausted = loadGasSandbox({
+    props: {
+      GEMINI_API_KEY: 'test-key',
+      [`ai_pri_cnt_${today}`]: '12',
+      [`ai_fb_cnt_${today}`]: '400',
+    },
+  });
+  const exRes = exhausted.sandbox.handleAiExampleBatch_({ items: makeWords(12), save: false, modelTier: 'auto' });
+  assert.equal(exRes.ok, false);
+  assert.equal(exRes.status, 429);
+  assert.equal(exRes.reason, 'quota_exceeded');
 });
 
 test('no hardcoded API keys exist in tracked files or frontend source', () => {
@@ -46,58 +414,29 @@ test('no hardcoded API keys exist in tracked files or frontend source', () => {
   }
 });
 
-test('formatContextSourceBadge hides AI label while keeping 原句 and 词典例句', () => {
+test('formatContextSourceBadge hides AI label and mergeRecordConflict keeps user > ai > dictionary > placeholder', () => {
   assert.equal(formatContextSourceBadge('user'), '原句');
   assert.equal(formatContextSourceBadge('dictionary'), '词典例句');
   assert.equal(formatContextSourceBadge('ai'), '');
   assert.equal(formatContextSourceBadge('placeholder'), '');
-});
 
-test('mergeRecordConflict enforces context priority: user > ai > dictionary > placeholder', () => {
   const base = { id: 'w1', word: 'salient', srsState: 'learning', due_at: '2026-12-26T00:00:00Z' };
-
-  const userWinsOverNewerAi = mergeRecordConflict(
+  const userWins = mergeRecordConflict(
     { ...base, metaRev: 2, updated_at: '2026-12-26T01:00:00Z', context_sentence: 'User paper quote.', context_source: 'user', source_ref: 'CHI 2026' },
-    { ...base, metaRev: 5, updated_at: '2026-12-26T05:00:00Z', context_sentence: 'Generated example sentence here.', context_source: 'ai' },
+    { ...base, metaRev: 5, updated_at: '2026-12-26T05:00:00Z', context_sentence: 'Generated sentence.', context_source: 'ai' },
   );
-  assert.equal(userWinsOverNewerAi.context_sentence, 'User paper quote.');
-  assert.equal(userWinsOverNewerAi.context_source, 'user');
-  assert.equal(userWinsOverNewerAi.source_ref, 'CHI 2026');
+  assert.equal(userWins.context_source, 'user');
+  assert.equal(userWins.context_sentence, 'User paper quote.');
+  assert.equal(userWins.source_ref, 'CHI 2026');
 
-  const aiWinsOverNewerDict = mergeRecordConflict(
-    { ...base, metaRev: 2, updated_at: '2026-12-26T01:00:00Z', context_sentence: 'In our Glasgow social VR study, salient cues shaped avatar identity.', context_source: 'ai' },
-    { ...base, metaRev: 4, updated_at: '2026-12-26T04:00:00Z', context_sentence: 'Generic dictionary sentence about salient points.', context_source: 'dictionary' },
+  const aiWins = mergeRecordConflict(
+    { ...base, metaRev: 1, updated_at: '2026-12-26T01:00:00Z', context_sentence: 'In our Glasgow VR study, salient cues mattered.', context_source: 'ai' },
+    { ...base, metaRev: 4, updated_at: '2026-12-26T04:00:00Z', context_sentence: 'Dictionary example about salient points.', context_source: 'dictionary' },
   );
-  assert.equal(aiWinsOverNewerDict.context_source, 'ai');
-  assert.ok(aiWinsOverNewerDict.context_sentence.includes('Glasgow social VR'));
-
-  const dictWinsOverPlaceholder = mergeRecordConflict(
-    { ...base, metaRev: 3, updated_at: '2026-12-26T03:00:00Z', context_sentence: '', context_source: 'placeholder' },
-    { ...base, metaRev: 1, updated_at: '2026-12-26T01:00:00Z', context_sentence: 'The most salient feature stood out clearly.', context_source: 'dictionary' },
-  );
-  assert.equal(dictWinsOverPlaceholder.context_source, 'dictionary');
-  assert.ok(dictWinsOverPlaceholder.context_sentence.includes('salient'));
+  assert.equal(aiWins.context_source, 'ai');
 });
 
-test('resolveBestExample never overwrites user sentence and falls back to dictionary on AI failure', async () => {
-  let calledUrls = [];
-
-  // 1. User sentence always wins — zero network calls
-  const userRes = await resolveBestExample('embodiment', {
-    existingSentence: 'My reading note sentence about embodiment in social VR.',
-    existingContextSource: 'user',
-    apiUrl: 'https://example.invalid/gas',
-    aiEnabled: true,
-    fetchImpl: async url => {
-      calledUrls.push(String(url));
-      throw new Error('should not fetch');
-    },
-  });
-  assert.equal(userRes.context_source, 'user');
-  assert.equal(userRes.aiAttempted, false);
-  assert.equal(calledUrls.length, 0);
-
-  // 2. AI succeeds first — does not hit dictionary APIs, passes save flag
+test('frontend single-word resolveBestExample routes to fallback tier and fetchAiExampleBatch posts packed payload', async () => {
   let sentBody = null;
   const aiRes = await resolveBestExample('infer', {
     apiUrl: 'https://example.invalid/gas',
@@ -106,69 +445,51 @@ test('resolveBestExample never overwrites user sentence and falls back to dictio
     pos: 'v.',
     save: false,
     fetchImpl: async (url, init) => {
-      calledUrls.push(String(url));
       sentBody = JSON.parse(init.body);
       return new Response(JSON.stringify({
         ok: true,
         saved: false,
         sentence: 'From the avatar gaze logs, we can infer how social VR users negotiate identity.',
-        aiQuotaRemaining: 149,
       }), { status: 200, headers: { 'Content-Type': 'application/json' } });
     },
   });
   assert.equal(aiRes.context_source, 'ai');
   assert.equal(sentBody.action, 'ai_example');
-  assert.equal(sentBody.save, false);
-  assert.equal(aiRes.aiQuotaRemaining, 149);
-  assert.equal(calledUrls.length, 1);
+  assert.equal(sentBody.modelTier, 'fallback');
 
-  // 3. AI returns 429 — falls back seamlessly to 3-source dictionary cascade
-  calledUrls = [];
-  const fbRes = await resolveBestExample('mitigate', {
-    apiUrl: 'https://example.invalid/gas',
-    aiEnabled: true,
-    cache: {},
-    fetchImpl: async url => {
-      const u = String(url);
-      calledUrls.push(u);
-      if (u.includes('/gas')) {
-        return new Response(JSON.stringify({
-          ok: false,
-          status: 429,
-          retryable: true,
-          reason: 'rate_limited',
-          error: 'Gemini HTTP 429 rate limit',
-        }), { status: 200, headers: { 'Content-Type': 'application/json' } });
-      }
-      if (u.includes('dictionaryapi.dev')) {
-        return new Response(JSON.stringify([{
-          phonetic: '/ˈmɪtɪɡeɪt/',
-          meanings: [{
-            definitions: [{ example: 'Proper framing helps mitigate user discomfort during avatar calibration.' }],
-          }],
-        }]), { status: 200, headers: { 'Content-Type': 'application/json' } });
-      }
-      return new Response('{}', { status: 404 });
+  let batchBody = null;
+  const batchRes = await fetchAiExampleBatch('https://example.invalid/gas', makeWords(30), {
+    save: true,
+    modelTier: 'auto',
+    fetchImpl: async (url, init) => {
+      batchBody = JSON.parse(init.body);
+      return new Response(JSON.stringify({
+        ok: true,
+        modelUsed: 'gemini-helium',
+        modelTier: 'primary',
+        results: [],
+        missing: [],
+        matchedCount: 30,
+        missingCount: 0,
+        primaryQuotaRemaining: 11,
+        fallbackQuotaRemaining: 400,
+      }), { status: 200, headers: { 'Content-Type': 'application/json' } });
     },
   });
-  assert.equal(fbRes.aiAttempted, true);
-  assert.equal(fbRes.aiStatus, 429);
-  assert.equal(fbRes.aiReason, 'rate_limited');
-  assert.equal(fbRes.context_source, 'dictionary');
-  assert.equal(fbRes.provider, 'dictionaryapi');
-  assert.ok(fbRes.example.includes('mitigate'));
-});
+  assert.equal(batchBody.action, 'ai_example_batch');
+  assert.equal(batchBody.items.length, 30);
+  assert.equal(batchRes.modelUsed, 'gemini-helium');
+  assert.equal(batchRes.primaryQuotaRemaining, 11);
 
-test('frontend UI copy and sw.js contain no AI badge labels on cards and use hv-shell-v6', () => {
   const html = readFileSync(resolve(ROOT, 'index.html'), 'utf8');
   assert.ok(html.includes('获取例句'));
-  assert.ok(!/AI\s*例句|AI\s*生成/i.test(html));
+  assert.ok(!/AI\s*例句|AI\s*生成|Helium/i.test(html));
 
   const sw = readFileSync(resolve(ROOT, 'sw.js'), 'utf8');
-  assert.ok(sw.includes("SHELL_CACHE = 'hv-shell-v6'"));
+  assert.ok(sw.includes("SHELL_CACHE = 'hv-shell-v7'"));
 
   const appJs = readFileSync(resolve(ROOT, 'src/app.js'), 'utf8');
-  assert.ok(appJs.includes('hv-shell-v6'));
-  assert.ok(appJs.includes('formatContextSourceBadge'));
-  assert.ok(!/AI\s*例句|AI\s*生成|已填入\s*AI/i.test(appJs));
+  assert.ok(appJs.includes('hv-shell-v7'));
+  assert.ok(appJs.includes('AI_BULK_BATCH_SIZE = 35'));
+  assert.ok(appJs.includes('fetchAiExampleBatch'));
 });

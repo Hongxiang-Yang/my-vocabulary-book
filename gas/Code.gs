@@ -10,11 +10,13 @@
  *    When `SYNC_TOKEN` is unset/empty, auth check is disabled so existing Easydict keeps working.
  *    Note: GAS Web Apps cannot read custom HTTP headers in doGet/doPost; tokens must be passed
  *    via `?token=...` query param or JSON POST body `{ token: "..." }`.
- * 5. Optional Gemini AI example generation (Item ⑤ — never commit real API keys):
+ * 5. Optional Gemini AI example generation (Plan A — never commit real API keys):
  *    Project Settings -> Script Properties:
  *    - Add `GEMINI_API_KEY` (required to enable `ai_example` / `ai_example_batch`).
- *    - Optional `GEMINI_MODEL` (defaults to `gemini-3.5-flash-lite`).
- *    - Optional `GEMINI_DAILY_CAP` (defaults to `150` successful generations per UTC day).
+ *    - Optional `GEMINI_PRIMARY_MODEL` (defaults to `gemini-helium`; bulk 25-50 word batches).
+ *    - Optional `GEMINI_FALLBACK_MODEL` (defaults to `gemini-3.5-flash-lite`; fallback + single new word).
+ *    - Optional `GEMINI_PRIMARY_DAILY_CAP` (defaults to `12` requests per UTC day; safety margin under 20 RPD free tier).
+ *    - Optional `GEMINI_FALLBACK_DAILY_CAP` (defaults to `400` requests per UTC day; safety margin under 500 RPD free tier).
  *    When `GEMINI_API_KEY` is unset/empty, `ping` returns `aiEnabled: false` and frontend
  *    falls back cleanly to the 3-source dictionary cascade.
  */
@@ -40,10 +42,16 @@ var META_HARD_LIMIT_CHARS = 45000; // Google Sheets cell hard limit is 50,000 ch
 var MAX_REVIEW_LOG_ITEMS = 30;
 var MAX_LAST_ACTION_IDS = 20;
 var GLOBAL_ACTION_CACHE_TTL_SEC = 60 * 60 * 6; // 6 hours
-var DEFAULT_GEMINI_MODEL = 'gemini-3.5-flash-lite';
-var DEFAULT_GEMINI_DAILY_CAP = 150;
-var MAX_AI_BATCH_ITEMS = 5;
-var AI_BATCH_TIME_BUDGET_MS = 22000; // Leave headroom under GAS Web App execution limits
+var DEFAULT_GEMINI_PRIMARY_MODEL = 'gemini-helium';
+var DEFAULT_GEMINI_FALLBACK_MODEL = 'gemini-3.5-flash-lite';
+var DEFAULT_PRIMARY_DAILY_CAP = 12;   // Safety cap under AI Studio Helium free tier (20 RPD)
+var DEFAULT_FALLBACK_DAILY_CAP = 400; // Safety cap under AI Studio 3.5 Flash-Lite free tier (500 RPD)
+var DEFAULT_AI_BATCH_SIZE = 35;       // Recommended 25-50 words packed per Helium call
+var MAX_AI_BATCH_ITEMS = 50;
+var PRIMARY_MIN_BATCH_FOR_AUTO = 10;  // Reserve Helium RPD slots for bulk batches (>=10 words)
+var MIN_PRIMARY_INTERVAL_MS = 12500;  // Protects Helium 5 RPM free tier (<= 4.8 RPM)
+var PRIMARY_COOLDOWN_SEC = 60;        // Cooldown after Helium HTTP 429
+var AI_BATCH_TIME_BUDGET_MS = 20000;  // Leave headroom under GAS Web App execution limits
 
 function doGet(e) {
   var params = (e && e.parameter) || {};
@@ -114,14 +122,24 @@ function dispatchAction_(payload) {
   var action = String(payload.action || 'list');
 
   if (action === 'ping') {
+    var priRem = getPrimaryQuotaRemaining_();
+    var fbRem = getFallbackQuotaRemaining_();
     return {
       ok: true,
       pong: true,
       schemaVersion: SCHEMA_VERSION,
       authEnabled: Boolean(getSyncToken_()),
       aiEnabled: Boolean(getGeminiApiKey_()),
-      geminiModel: getGeminiModel_(),
-      aiQuotaRemaining: getAiQuotaRemaining_(),
+      primaryModel: getPrimaryGeminiModel_(),
+      fallbackModel: getFallbackGeminiModel_(),
+      geminiModel: getPrimaryGeminiModel_(),
+      primaryQuotaRemaining: priRem,
+      primaryDailyCap: getPrimaryDailyCap_(),
+      fallbackQuotaRemaining: fbRem,
+      fallbackDailyCap: getFallbackDailyCap_(),
+      aiQuotaRemaining: priRem,
+      batchSizeDefault: DEFAULT_AI_BATCH_SIZE,
+      batchSizeMax: MAX_AI_BATCH_ITEMS,
       serverTime: new Date().toISOString(),
     };
   }
@@ -463,39 +481,378 @@ function recordGlobalActionId_(actionId) {
 }
 
 function handleAiExampleBatch_(payload) {
-  var items = typeof payload.items === 'string' ? JSON.parse(payload.items) : (payload.items || []);
-  if (!Array.isArray(items)) {
+  var startMs = Date.now();
+  var rawItems = typeof payload.items === 'string' ? JSON.parse(payload.items) : (payload.items || []);
+  if (!Array.isArray(rawItems)) {
     return { ok: false, error: 'items must be an array' };
   }
-  var limit = Math.min(items.length, MAX_AI_BATCH_ITEMS);
-  var results = [];
-  var stoppedReason = '';
-  var startMs = Date.now();
+  if (!rawItems.length) {
+    return buildBatchQuotaResponse_({
+      ok: true,
+      modelUsed: '',
+      modelTier: '',
+      fallbackModelUsed: '',
+      switchedFromPrimary: false,
+      switchedReason: '',
+      results: [],
+      missing: [],
+      repairedMissingCount: 0,
+    });
+  }
 
+  var apiKey = getGeminiApiKey_();
+  if (!apiKey) {
+    return buildBatchQuotaResponse_({
+      ok: false,
+      reason: 'missing_api_key',
+      retryable: false,
+      error: 'GEMINI_API_KEY not configured in Script Properties',
+      results: [],
+      missing: [],
+    });
+  }
+
+  var shouldSave = payload.save !== false;
+  var force = Boolean(payload.force);
+  var requestedTier = String(payload.modelTier || 'auto').toLowerCase();
+
+  // Deduplicate and bound batch size (max 50 words packed per request).
+  var items = [];
+  var seenKeys = {};
+  var limit = Math.min(rawItems.length, MAX_AI_BATCH_ITEMS);
   for (var i = 0; i < limit; i++) {
-    if (i > 0 && (Date.now() - startMs) >= AI_BATCH_TIME_BUDGET_MS) {
-      stoppedReason = 'time_budget';
-      break;
+    var r = rawItems[i] || {};
+    var w = String(r.word || '').trim();
+    if (!w) continue;
+    var dedupeKey = String(r.id || '') + '|' + w.toLowerCase();
+    if (seenKeys[dedupeKey]) continue;
+    seenKeys[dedupeKey] = true;
+    items.push({
+      id: String(r.id || ''),
+      word: w,
+      meaning: String(r.meaning || r.short_meaning || '').trim(),
+      pos: String(r.pos || '').trim(),
+      action_id: String(r.action_id || '').trim(),
+    });
+  }
+
+  if (!items.length) {
+    return buildBatchQuotaResponse_({
+      ok: true,
+      modelUsed: '',
+      modelTier: '',
+      fallbackModelUsed: '',
+      switchedFromPrimary: false,
+      switchedReason: '',
+      results: [],
+      missing: [],
+      repairedMissingCount: 0,
+    });
+  }
+
+  // Read Sheet once outside lock to skip user original sentences (and already-filled AI rows when !force).
+  var skippedResults = [];
+  var toGenerate = [];
+  if (shouldSave) {
+    var sheet = ensureSheetAndHeaders_();
+    var headers = readHeaders_(sheet);
+    var rows = readDataRows_(sheet, headers.length);
+    for (var j = 0; j < items.length; j++) {
+      var cand = items[j];
+      var matchIdx = findRowIndex_(rows, headers, cand.id, cand.word);
+      if (matchIdx >= 0) {
+        var existingRec = rowToRecord_(rows[matchIdx], headers);
+        var existingMeta = parseMetaSafe_(existingRec.meta_json);
+        if (existingMeta.context_source === 'user' && existingMeta.context_sentence) {
+          skippedResults.push({
+            ok: true,
+            skipped: true,
+            reason: 'user_context_exists',
+            id: cand.id || existingRec.id,
+            word: cand.word,
+            sentence: existingMeta.context_sentence,
+            record: existingRec,
+            action_id: cand.action_id,
+          });
+          continue;
+        }
+        if (!force && existingMeta.context_source === 'ai' && existingMeta.context_sentence) {
+          skippedResults.push({
+            ok: true,
+            skipped: true,
+            reason: 'context_exists',
+            id: cand.id || existingRec.id,
+            word: cand.word,
+            sentence: existingMeta.context_sentence,
+            record: existingRec,
+            action_id: cand.action_id,
+          });
+          continue;
+        }
+        if (!cand.meaning && existingMeta.short_meaning) cand.meaning = String(existingMeta.short_meaning);
+        if (!cand.pos && existingMeta.pos) cand.pos = String(existingMeta.pos);
+        if (!cand.id && existingRec.id) cand.id = String(existingRec.id);
+      }
+      toGenerate.push(cand);
     }
-    var res = handleAiExample_(items[i] || {});
-    results.push(res);
-    if (!res.ok && (res.status === 429 || res.reason === 'quota_exceeded' || res.reason === 'missing_api_key')) {
-      stoppedReason = res.reason || 'rate_limited';
-      break;
-    }
-    if (i < limit - 1) {
-      Utilities.sleep(250);
+  } else {
+    toGenerate = items.slice();
+  }
+
+  if (!toGenerate.length) {
+    return buildBatchQuotaResponse_({
+      ok: true,
+      modelUsed: '',
+      modelTier: '',
+      fallbackModelUsed: '',
+      switchedFromPrimary: false,
+      switchedReason: '',
+      results: skippedResults,
+      missing: [],
+      repairedMissingCount: 0,
+    });
+  }
+
+  var tryPrimary = (
+    requestedTier === 'primary'
+    || (requestedTier === 'auto' && toGenerate.length >= PRIMARY_MIN_BATCH_FOR_AUTO)
+  );
+
+  var modelUsed = '';
+  var modelTier = '';
+  var fallbackModelUsed = '';
+  var switchedFromPrimary = false;
+  var switchedReason = '';
+  var matched = [];
+  var missing = toGenerate.slice();
+  var repairedMissingCount = 0;
+
+  if (tryPrimary) {
+    var priSlot = tryReserveModelSlot_('primary');
+    if (!priSlot.allowed) {
+      switchedFromPrimary = true;
+      switchedReason = priSlot.reason || 'primary_daily_cap';
+    } else {
+      var priRes = callGeminiBatch_(apiKey, priSlot.model, toGenerate);
+      modelUsed = priSlot.model;
+      modelTier = 'primary';
+      if (priRes.ok && priRes.matched && priRes.matched.length > 0) {
+        matched = priRes.matched;
+        missing = priRes.missing || [];
+      } else {
+        if (priRes.status === 429) {
+          markPrimaryCooldown_(PRIMARY_COOLDOWN_SEC);
+          switchedReason = 'primary_rate_limited';
+        } else {
+          switchedReason = priRes.reason || 'primary_error';
+        }
+        switchedFromPrimary = true;
+        modelUsed = '';
+        modelTier = '';
+        missing = toGenerate.slice();
+      }
     }
   }
-  return {
+
+  // Full fallback if primary was skipped (cap/RPM/cooldown) or failed completely.
+  if (!matched.length && missing.length > 0) {
+    var fbSlot = tryReserveModelSlot_('fallback');
+    if (!fbSlot.allowed) {
+      return buildBatchQuotaResponse_({
+        ok: false,
+        status: 429,
+        retryable: false,
+        reason: 'quota_exceeded',
+        error: 'Both primary and fallback daily Gemini caps reached',
+        modelUsed: '',
+        modelTier: '',
+        fallbackModelUsed: '',
+        switchedFromPrimary: switchedFromPrimary,
+        switchedReason: switchedReason || fbSlot.reason || 'fallback_daily_cap',
+        results: skippedResults,
+        missing: missing,
+        repairedMissingCount: 0,
+      });
+    }
+    var fbRes = callGeminiBatch_(apiKey, fbSlot.model, missing);
+    modelUsed = fbSlot.model;
+    modelTier = 'fallback';
+    fallbackModelUsed = fbSlot.model;
+    if (!fbRes.ok) {
+      return buildBatchQuotaResponse_({
+        ok: false,
+        status: fbRes.status || 0,
+        retryable: Boolean(fbRes.retryable),
+        reason: fbRes.reason || 'gemini_error',
+        error: fbRes.error || 'Gemini fallback batch failed',
+        modelUsed: modelUsed,
+        modelTier: modelTier,
+        fallbackModelUsed: fallbackModelUsed,
+        switchedFromPrimary: switchedFromPrimary,
+        switchedReason: switchedReason,
+        results: skippedResults,
+        missing: missing,
+        repairedMissingCount: 0,
+      });
+    }
+    matched = fbRes.matched || [];
+    missing = fbRes.missing || [];
+  } else if (
+    matched.length > 0
+    && missing.length > 0
+    && modelTier === 'primary'
+    && (Date.now() - startMs) < AI_BATCH_TIME_BUDGET_MS
+  ) {
+    // Missing-only repair on 3.5 Flash-Lite — never re-send the already valid words!
+    var repairSlot = tryReserveModelSlot_('fallback');
+    if (repairSlot.allowed) {
+      var repairRes = callGeminiBatch_(apiKey, repairSlot.model, missing);
+      fallbackModelUsed = repairSlot.model;
+      if (repairRes.ok && repairRes.matched && repairRes.matched.length > 0) {
+        repairedMissingCount = repairRes.matched.length;
+        matched = matched.concat(repairRes.matched);
+        missing = repairRes.missing || [];
+      }
+    }
+  }
+
+  var writtenResults = shouldSave
+    ? writeBatchMatchedToSheet_(matched)
+    : matched.map(function (m) {
+      return {
+        ok: true,
+        saved: false,
+        id: m.id,
+        word: m.word,
+        sentence: m.sentence,
+        action_id: m.action_id || '',
+      };
+    });
+
+  return buildBatchQuotaResponse_({
     ok: true,
+    modelUsed: modelUsed,
+    modelTier: modelTier,
+    fallbackModelUsed: fallbackModelUsed,
+    switchedFromPrimary: switchedFromPrimary,
+    switchedReason: switchedReason,
+    results: skippedResults.concat(writtenResults),
+    missing: missing,
+    repairedMissingCount: repairedMissingCount,
+  });
+}
+
+function buildBatchQuotaResponse_(base) {
+  var results = base.results || [];
+  var missing = base.missing || [];
+  var matchedCount = 0;
+  for (var i = 0; i < results.length; i++) {
+    if (results[i] && results[i].ok && !results[i].skipped) matchedCount++;
+  }
+  return {
+    ok: Boolean(base.ok),
+    status: base.status || (base.ok ? 200 : 0),
+    retryable: Boolean(base.retryable),
+    reason: base.reason || '',
+    error: base.error || '',
+    modelUsed: base.modelUsed || '',
+    modelTier: base.modelTier || '',
+    fallbackModelUsed: base.fallbackModelUsed || '',
+    switchedFromPrimary: Boolean(base.switchedFromPrimary),
+    switchedReason: base.switchedReason || '',
     results: results,
-    processed: results.length,
-    stoppedReason: stoppedReason,
-    aiQuotaRemaining: getAiQuotaRemaining_(),
+    missing: missing,
+    matchedCount: matchedCount,
+    missingCount: missing.length,
+    repairedMissingCount: Number(base.repairedMissingCount || 0),
+    primaryQuotaRemaining: getPrimaryQuotaRemaining_(),
+    primaryDailyCap: getPrimaryDailyCap_(),
+    fallbackQuotaRemaining: getFallbackQuotaRemaining_(),
+    fallbackDailyCap: getFallbackDailyCap_(),
+    aiQuotaRemaining: getPrimaryQuotaRemaining_(),
   };
 }
 
+function writeBatchMatchedToSheet_(matchedItems) {
+  if (!matchedItems.length) return [];
+  var lock = LockService.getScriptLock();
+  lock.waitLock(10000);
+  try {
+    var sheet = ensureSheetAndHeaders_();
+    var headers = readHeaders_(sheet);
+    var rows = readDataRows_(sheet, headers.length);
+    var nowIso = new Date().toISOString();
+    var out = [];
+
+    for (var i = 0; i < matchedItems.length; i++) {
+      var item = matchedItems[i];
+      var matchIndex = findRowIndex_(rows, headers, item.id, item.word);
+      if (matchIndex < 0) {
+        out.push({
+          ok: true,
+          saved: false,
+          id: item.id,
+          word: item.word,
+          sentence: item.sentence,
+          action_id: item.action_id || '',
+        });
+        continue;
+      }
+
+      var existingRecord = rowToRecord_(rows[matchIndex], headers);
+      var existingMeta = parseMetaSafe_(existingRecord.meta_json);
+      // Double-check under lock so concurrent user original sentences always win.
+      if (existingMeta.context_source === 'user' && existingMeta.context_sentence) {
+        out.push({
+          ok: true,
+          skipped: true,
+          reason: 'user_context_exists',
+          id: existingRecord.id,
+          word: item.word,
+          sentence: existingMeta.context_sentence,
+          record: existingRecord,
+          action_id: item.action_id || '',
+        });
+        continue;
+      }
+
+      var mergedMeta = cloneObj_(existingMeta);
+      mergedMeta.schemaVersion = SCHEMA_VERSION;
+      mergedMeta.metaRev = Number(existingMeta.metaRev || 0) + 1;
+      mergedMeta.updated_at = nowIso;
+      mergedMeta.context_sentence = item.sentence;
+      mergedMeta.context_source = 'ai';
+
+      var actionIds = (existingMeta.lastActionIds || []).slice();
+      if (item.action_id) actionIds.push(item.action_id);
+      mergedMeta.lastActionIds = dedupeStrings_(actionIds).slice(-MAX_LAST_ACTION_IDS);
+
+      existingRecord.meta_json = serializeMetaWithCap_(mergedMeta);
+      writeRow_(sheet, matchIndex + 2, headers, existingRecord);
+      rows[matchIndex] = recordToRow_(existingRecord, headers);
+      recordGlobalActionId_(item.action_id);
+
+      out.push({
+        ok: true,
+        saved: true,
+        id: existingRecord.id,
+        word: item.word,
+        sentence: item.sentence,
+        record: existingRecord,
+        action_id: item.action_id || '',
+      });
+    }
+    return out;
+  } finally {
+    lock.releaseLock();
+  }
+}
+
+/**
+ * Single immediate new-word generation.
+ * Defaults to `fallback` tier (gemini-3.5-flash-lite, 15 RPM / 500 RPD) to preserve
+ * scarce Gemini Helium quota (5 RPM / 20 RPD) exclusively for bulk 25-50 word batches.
+ */
 function handleAiExample_(payload) {
   var actionId = String(payload.action_id || '').trim();
   var word = String(payload.word || '').trim();
@@ -503,6 +860,7 @@ function handleAiExample_(payload) {
   var pos = String(payload.pos || '').trim();
   var shouldSave = payload.save !== false;
   var force = Boolean(payload.force);
+  var requestedTier = String(payload.modelTier || 'fallback').toLowerCase();
   var hasTargetRow = Boolean(payload.id || word);
 
   if (!word) {
@@ -543,7 +901,9 @@ function handleAiExample_(payload) {
           sentence: preMeta.context_sentence,
           record: preCheck,
           action_id: actionId,
-          aiQuotaRemaining: getAiQuotaRemaining_(),
+          primaryQuotaRemaining: getPrimaryQuotaRemaining_(),
+          fallbackQuotaRemaining: getFallbackQuotaRemaining_(),
+          aiQuotaRemaining: getPrimaryQuotaRemaining_(),
         };
       }
       if (!meaning && preMeta.short_meaning) meaning = String(preMeta.short_meaning);
@@ -551,24 +911,76 @@ function handleAiExample_(payload) {
     }
   }
 
-  if (getAiQuotaRemaining_() <= 0) {
-    return { ok: false, reason: 'quota_exceeded', retryable: false, status: 429, error: 'Daily Gemini quota cap reached', action_id: actionId };
+  var gen = null;
+  var modelUsed = '';
+  var modelTier = '';
+  var switchedFromPrimary = false;
+  var switchedReason = '';
+
+  if (requestedTier === 'primary') {
+    var priSlot = tryReserveModelSlot_('primary');
+    if (priSlot.allowed) {
+      var priRes = callGeminiForExample_(apiKey, priSlot.model, word, meaning, pos);
+      if (priRes.ok) {
+        gen = priRes;
+        modelUsed = priSlot.model;
+        modelTier = 'primary';
+      } else {
+        if (priRes.status === 429) {
+          markPrimaryCooldown_(PRIMARY_COOLDOWN_SEC);
+          switchedReason = 'primary_rate_limited';
+        } else {
+          switchedReason = priRes.reason || 'primary_error';
+        }
+        switchedFromPrimary = true;
+      }
+    } else {
+      switchedFromPrimary = true;
+      switchedReason = priSlot.reason || 'primary_daily_cap';
+    }
   }
 
-  var gen = callGeminiForExample_(apiKey, word, meaning, pos);
-  if (!gen.ok) {
-    return {
-      ok: false,
-      word: word,
-      status: gen.status || 0,
-      retryable: Boolean(gen.retryable),
-      reason: gen.reason || 'gemini_error',
-      error: gen.error || 'Gemini generation failed',
-      action_id: actionId,
-    };
+  if (!gen) {
+    var fbSlot = tryReserveModelSlot_('fallback');
+    if (!fbSlot.allowed) {
+      return {
+        ok: false,
+        word: word,
+        reason: 'quota_exceeded',
+        retryable: false,
+        status: 429,
+        error: 'Daily Gemini quota cap reached',
+        switchedFromPrimary: switchedFromPrimary,
+        switchedReason: switchedReason || fbSlot.reason || 'fallback_daily_cap',
+        primaryQuotaRemaining: getPrimaryQuotaRemaining_(),
+        fallbackQuotaRemaining: getFallbackQuotaRemaining_(),
+        aiQuotaRemaining: getPrimaryQuotaRemaining_(),
+        action_id: actionId,
+      };
+    }
+    var fbRes = callGeminiForExample_(apiKey, fbSlot.model, word, meaning, pos);
+    if (!fbRes.ok) {
+      return {
+        ok: false,
+        word: word,
+        status: fbRes.status || 0,
+        retryable: Boolean(fbRes.retryable),
+        reason: fbRes.reason || 'gemini_error',
+        error: fbRes.error || 'Gemini generation failed',
+        modelUsed: fbSlot.model,
+        modelTier: 'fallback',
+        switchedFromPrimary: switchedFromPrimary,
+        switchedReason: switchedReason,
+        primaryQuotaRemaining: getPrimaryQuotaRemaining_(),
+        fallbackQuotaRemaining: getFallbackQuotaRemaining_(),
+        aiQuotaRemaining: getPrimaryQuotaRemaining_(),
+        action_id: actionId,
+      };
+    }
+    gen = fbRes;
+    modelUsed = fbSlot.model;
+    modelTier = 'fallback';
   }
-
-  incrementAiUsage_();
 
   if (!shouldSave) {
     return {
@@ -576,100 +988,59 @@ function handleAiExample_(payload) {
       saved: false,
       word: word,
       sentence: gen.sentence,
+      modelUsed: modelUsed,
+      modelTier: modelTier,
+      switchedFromPrimary: switchedFromPrimary,
+      switchedReason: switchedReason,
       action_id: actionId,
-      aiQuotaRemaining: getAiQuotaRemaining_(),
+      primaryQuotaRemaining: getPrimaryQuotaRemaining_(),
+      fallbackQuotaRemaining: getFallbackQuotaRemaining_(),
+      aiQuotaRemaining: getPrimaryQuotaRemaining_(),
     };
   }
 
-  // Acquire script lock only for the brief Sheet write-back.
-  var lock = LockService.getScriptLock();
-  lock.waitLock(10000);
-  try {
-    var sheet = ensureSheetAndHeaders_();
-    var headers = readHeaders_(sheet);
-    var rows = readDataRows_(sheet, headers.length);
-    var matchIndex = findRowIndex_(rows, headers, payload.id, word);
-    if (matchIndex < 0) {
-      return {
-        ok: true,
-        saved: false,
-        word: word,
-        sentence: gen.sentence,
-        action_id: actionId,
-        aiQuotaRemaining: getAiQuotaRemaining_(),
-      };
-    }
+  var written = writeBatchMatchedToSheet_([{
+    id: payload.id || '',
+    word: word,
+    sentence: gen.sentence,
+    action_id: actionId,
+  }])[0] || { ok: true, saved: false, word: word, sentence: gen.sentence };
 
-    var existingRecord = rowToRecord_(rows[matchIndex], headers);
-    var existingMeta = parseMetaSafe_(existingRecord.meta_json);
-    // Double-check under lock in case user saved an original sentence concurrently.
-    if (existingMeta.context_source === 'user' && existingMeta.context_sentence) {
-      return {
-        ok: true,
-        skipped: true,
-        reason: 'user_context_exists',
-        word: word,
-        sentence: existingMeta.context_sentence,
-        record: existingRecord,
-        action_id: actionId,
-      };
-    }
-
-    var nowIso = new Date().toISOString();
-    var mergedMeta = cloneObj_(existingMeta);
-    mergedMeta.schemaVersion = SCHEMA_VERSION;
-    mergedMeta.metaRev = Number(existingMeta.metaRev || 0) + 1;
-    mergedMeta.updated_at = nowIso;
-    mergedMeta.context_sentence = gen.sentence;
-    mergedMeta.context_source = 'ai';
-
-    var actionIds = (existingMeta.lastActionIds || []).slice();
-    if (actionId) actionIds.push(actionId);
-    mergedMeta.lastActionIds = dedupeStrings_(actionIds).slice(-MAX_LAST_ACTION_IDS);
-
-    existingRecord.meta_json = serializeMetaWithCap_(mergedMeta);
-    writeRow_(sheet, matchIndex + 2, headers, existingRecord);
-    recordGlobalActionId_(actionId);
-
-    return {
-      ok: true,
-      saved: true,
-      word: word,
-      sentence: gen.sentence,
-      record: existingRecord,
-      action_id: actionId,
-      aiQuotaRemaining: getAiQuotaRemaining_(),
-    };
-  } finally {
-    lock.releaseLock();
-  }
+  written.modelUsed = modelUsed;
+  written.modelTier = modelTier;
+  written.switchedFromPrimary = switchedFromPrimary;
+  written.switchedReason = switchedReason;
+  written.primaryQuotaRemaining = getPrimaryQuotaRemaining_();
+  written.fallbackQuotaRemaining = getFallbackQuotaRemaining_();
+  written.aiQuotaRemaining = getPrimaryQuotaRemaining_();
+  return written;
 }
 
-function callGeminiForExample_(apiKey, word, meaning, pos) {
-  var model = getGeminiModel_();
-  var endpoint = 'https://generativelanguage.googleapis.com/v1beta/models/' + encodeURIComponent(model) + ':generateContent';
-
-  var promptLines = [
-    'You are writing ONE natural English example sentence for a personal vocabulary notebook.',
-    'Reader profile: a PhD researcher at the University of Glasgow working on social VR, avatar identity, human-computer interaction, and academic reading/writing.',
-    'Goal: craft a vivid, idiomatic, memorable sentence (12-26 words) that fits either academic writing/social VR research OR everyday doctoral life in Glasgow/UK.',
-    'Target word/phrase: "' + word + '"',
-  ];
-  if (pos) promptLines.push('Part of speech: ' + pos);
-  if (meaning) promptLines.push('Intended meaning (Chinese gloss): ' + meaning);
-  promptLines.push('Rules:');
-  promptLines.push('- Must use the exact target word (or a natural inflection) accurately with the intended meaning.');
-  promptLines.push('- Sound natural and specific, never generic filler or textbook clichés.');
-  promptLines.push('- Return JSON only: {"sentence": "..."} with no extra commentary or markdown.');
-
-  var body = {
-    contents: [
-      {
-        role: 'user',
-        parts: [{ text: promptLines.join('\n') }],
+function buildGenerationConfig_(model, isBatch) {
+  var cfg = isBatch
+    ? {
+      responseMimeType: 'application/json',
+      responseSchema: {
+        type: 'OBJECT',
+        properties: {
+          items: {
+            type: 'ARRAY',
+            items: {
+              type: 'OBJECT',
+              properties: {
+                idx: { type: 'INTEGER' },
+                word: { type: 'STRING' },
+                sentence: { type: 'STRING' },
+              },
+              required: ['idx', 'word', 'sentence'],
+            },
+          },
+        },
+        required: ['items'],
       },
-    ],
-    generationConfig: {
+      maxOutputTokens: 6144,
+    }
+    : {
       responseMimeType: 'application/json',
       responseSchema: {
         type: 'OBJECT',
@@ -679,7 +1050,26 @@ function callGeminiForExample_(apiKey, word, meaning, pos) {
         required: ['sentence'],
       },
       maxOutputTokens: 256,
-    },
+    };
+
+  // Gemini Helium defaults to HIGH thinking; use LOW so 25-50 word batches stay fast & natural
+  // without wasting output tokens or hitting GAS Web App timeouts.
+  if (/^gemini-(?:helium|4-)/i.test(String(model || ''))) {
+    cfg.thinkingConfig = { thinkingLevel: 'low' };
+  }
+  return cfg;
+}
+
+function invokeGeminiGenerateContent_(apiKey, model, promptText, isBatch) {
+  var endpoint = 'https://generativelanguage.googleapis.com/v1beta/models/' + encodeURIComponent(model) + ':generateContent';
+  var body = {
+    contents: [
+      {
+        role: 'user',
+        parts: [{ text: promptText }],
+      },
+    ],
+    generationConfig: buildGenerationConfig_(model, isBatch),
   };
 
   var response;
@@ -734,12 +1124,153 @@ function callGeminiForExample_(apiKey, word, meaning, pos) {
     && parsed.candidates[0].content.parts[0].text
   ) || '';
 
-  var sentence = extractSentenceFromModelText_(textPart);
-  if (!isValidGeneratedSentence_(sentence, word)) {
-    return { ok: false, status: code, retryable: true, reason: 'invalid_sentence', error: 'Generated sentence failed validation' };
+  return { ok: true, status: code, textPart: textPart };
+}
+
+function callGeminiBatch_(apiKey, model, items) {
+  var compactInput = [];
+  for (var i = 0; i < items.length; i++) {
+    var entry = { idx: i, word: items[i].word };
+    if (items[i].pos) entry.pos = items[i].pos;
+    if (items[i].meaning) entry.meaning = items[i].meaning;
+    compactInput.push(entry);
   }
 
+  var promptLines = [
+    'You are writing natural English example sentences for a personal vocabulary notebook.',
+    'Reader profile: a PhD researcher at the University of Glasgow working on social VR, avatar identity, human-computer interaction, and academic reading/writing.',
+    'Goal: for EACH item in the JSON list below, craft ONE vivid, idiomatic, memorable sentence (12-26 words) that fits either academic writing/social VR research OR everyday doctoral life in Glasgow/UK.',
+    'Strict alignment rules:',
+    '- Return JSON only: {"items": [{"idx": 0, "word": "...", "sentence": "..."}, ...]} with no markdown or commentary.',
+    '- Echo the exact `idx` integer and exact `word` string for every input item (1-to-1, do not skip, reorder idx, or merge items).',
+    '- Each sentence must use its target word (or a natural inflection) accurately matching the intended Chinese gloss when provided.',
+    '- Sound natural and specific, never generic filler or textbook clichés.',
+    'Input items (JSON):',
+    JSON.stringify(compactInput),
+  ];
+
+  var raw = invokeGeminiGenerateContent_(apiKey, model, promptLines.join('\n'), true);
+  if (!raw.ok) return raw;
+
+  var aligned = alignAndValidateBatchOutput_(items, raw.textPart);
+  if (aligned.parseError) {
+    return {
+      ok: false,
+      status: raw.status,
+      retryable: true,
+      reason: 'parse_error',
+      error: 'Failed to parse batch JSON from Gemini',
+      matched: [],
+      missing: items.slice(),
+    };
+  }
+  return {
+    ok: true,
+    status: raw.status,
+    matched: aligned.matched,
+    missing: aligned.missing,
+  };
+}
+
+function callGeminiForExample_(apiKey, model, word, meaning, pos) {
+  var promptLines = [
+    'You are writing ONE natural English example sentence for a personal vocabulary notebook.',
+    'Reader profile: a PhD researcher at the University of Glasgow working on social VR, avatar identity, human-computer interaction, and academic reading/writing.',
+    'Goal: craft a vivid, idiomatic, memorable sentence (12-26 words) that fits either academic writing/social VR research OR everyday doctoral life in Glasgow/UK.',
+    'Target word/phrase: "' + word + '"',
+  ];
+  if (pos) promptLines.push('Part of speech: ' + pos);
+  if (meaning) promptLines.push('Intended meaning (Chinese gloss): ' + meaning);
+  promptLines.push('Rules:');
+  promptLines.push('- Must use the exact target word (or a natural inflection) accurately with the intended meaning.');
+  promptLines.push('- Sound natural and specific, never generic filler or textbook clichés.');
+  promptLines.push('- Return JSON only: {"sentence": "..."} with no extra commentary or markdown.');
+
+  var raw = invokeGeminiGenerateContent_(apiKey, model, promptLines.join('\n'), false);
+  if (!raw.ok) return raw;
+
+  var sentence = extractSentenceFromModelText_(raw.textPart);
+  if (!isValidGeneratedSentence_(sentence, word)) {
+    return { ok: false, status: raw.status, retryable: true, reason: 'invalid_sentence', error: 'Generated sentence failed validation' };
+  }
   return { ok: true, sentence: sentence };
+}
+
+function alignAndValidateBatchOutput_(requestedItems, textPart) {
+  var cleaned = String(textPart || '').replace(/```json|```/gi, '').trim();
+  if (!cleaned) {
+    return { parseError: true, matched: [], missing: requestedItems.slice() };
+  }
+  var parsed;
+  try {
+    parsed = JSON.parse(cleaned);
+  } catch (err) {
+    return { parseError: true, matched: [], missing: requestedItems.slice() };
+  }
+
+  var list = Array.isArray(parsed)
+    ? parsed
+    : (parsed && Array.isArray(parsed.items) ? parsed.items : null);
+  if (!list) {
+    return { parseError: true, matched: [], missing: requestedItems.slice() };
+  }
+
+  var matchedByIdx = {};
+  var reasonByIdx = {};
+
+  for (var i = 0; i < list.length; i++) {
+    var row = list[i];
+    if (!row || typeof row !== 'object') continue;
+    var rawIdx = row.idx;
+    var idx = (typeof rawIdx === 'number' && Math.floor(rawIdx) === rawIdx)
+      ? rawIdx
+      : (/^\d+$/.test(String(rawIdx)) ? Number(rawIdx) : -1);
+    if (idx < 0 || idx >= requestedItems.length) continue;
+    if (matchedByIdx[idx]) continue; // First valid entry wins for duplicate idx
+
+    var expected = requestedItems[idx];
+    var gotWord = String(row.word || '').trim().toLowerCase();
+    var expectedWord = String(expected.word || '').trim().toLowerCase();
+    if (!gotWord || gotWord !== expectedWord) {
+      reasonByIdx[idx] = 'word_mismatch';
+      continue;
+    }
+
+    var sentence = String(row.sentence || '').replace(/\s+/g, ' ').trim();
+    if (!isValidGeneratedSentence_(sentence, expected.word)) {
+      reasonByIdx[idx] = 'invalid_sentence';
+      continue;
+    }
+
+    matchedByIdx[idx] = {
+      idx: idx,
+      id: expected.id || '',
+      word: expected.word,
+      meaning: expected.meaning || '',
+      pos: expected.pos || '',
+      action_id: expected.action_id || '',
+      sentence: sentence,
+    };
+  }
+
+  var matched = [];
+  var missing = [];
+  for (var j = 0; j < requestedItems.length; j++) {
+    if (matchedByIdx[j]) {
+      matched.push(matchedByIdx[j]);
+    } else {
+      var orig = requestedItems[j];
+      missing.push({
+        id: orig.id || '',
+        word: orig.word,
+        meaning: orig.meaning || '',
+        pos: orig.pos || '',
+        action_id: orig.action_id || '',
+        reason: reasonByIdx[j] || 'missing',
+      });
+    }
+  }
+  return { parseError: false, matched: matched, missing: missing };
 }
 
 function extractSentenceFromModelText_(text) {
@@ -776,29 +1307,81 @@ function getGeminiApiKey_() {
   return PropertiesService.getScriptProperties().getProperty('GEMINI_API_KEY') || '';
 }
 
-function getGeminiModel_() {
-  return PropertiesService.getScriptProperties().getProperty('GEMINI_MODEL') || DEFAULT_GEMINI_MODEL;
+function getPrimaryGeminiModel_() {
+  return PropertiesService.getScriptProperties().getProperty('GEMINI_PRIMARY_MODEL') || DEFAULT_GEMINI_PRIMARY_MODEL;
 }
 
-function getAiDailyCap_() {
-  var raw = Number(PropertiesService.getScriptProperties().getProperty('GEMINI_DAILY_CAP') || DEFAULT_GEMINI_DAILY_CAP);
-  return raw > 0 ? Math.floor(raw) : DEFAULT_GEMINI_DAILY_CAP;
+function getFallbackGeminiModel_() {
+  return PropertiesService.getScriptProperties().getProperty('GEMINI_FALLBACK_MODEL') || DEFAULT_GEMINI_FALLBACK_MODEL;
 }
 
-function aiUsageKey_() {
-  return 'ai_cnt_' + new Date().toISOString().slice(0, 10);
+function getPrimaryDailyCap_() {
+  var raw = Number(PropertiesService.getScriptProperties().getProperty('GEMINI_PRIMARY_DAILY_CAP') || DEFAULT_PRIMARY_DAILY_CAP);
+  return raw > 0 ? Math.floor(raw) : DEFAULT_PRIMARY_DAILY_CAP;
 }
 
-function getAiQuotaRemaining_() {
-  var used = Number(PropertiesService.getScriptProperties().getProperty(aiUsageKey_()) || 0);
-  return Math.max(0, getAiDailyCap_() - used);
+function getFallbackDailyCap_() {
+  var raw = Number(PropertiesService.getScriptProperties().getProperty('GEMINI_FALLBACK_DAILY_CAP') || DEFAULT_FALLBACK_DAILY_CAP);
+  return raw > 0 ? Math.floor(raw) : DEFAULT_FALLBACK_DAILY_CAP;
 }
 
-function incrementAiUsage_() {
-  var props = PropertiesService.getScriptProperties();
-  var key = aiUsageKey_();
-  var used = Number(props.getProperty(key) || 0) + 1;
-  props.setProperty(key, String(used));
+function modelUsageKey_(tier) {
+  var prefix = tier === 'primary' ? 'ai_pri_cnt_' : 'ai_fb_cnt_';
+  return prefix + new Date().toISOString().slice(0, 10);
+}
+
+function getPrimaryQuotaRemaining_() {
+  var used = Number(PropertiesService.getScriptProperties().getProperty(modelUsageKey_('primary')) || 0);
+  return Math.max(0, getPrimaryDailyCap_() - used);
+}
+
+function getFallbackQuotaRemaining_() {
+  var used = Number(PropertiesService.getScriptProperties().getProperty(modelUsageKey_('fallback')) || 0);
+  return Math.max(0, getFallbackDailyCap_() - used);
+}
+
+function markPrimaryCooldown_(sec) {
+  CacheService.getScriptCache().put('ai_pri_cd', '1', sec || PRIMARY_COOLDOWN_SEC);
+}
+
+/**
+ * Atomically reserves one outbound quota slot before UrlFetchApp.fetch so concurrent tabs
+ * can never push Helium past its daily safety cap (12/20 RPD) or 5 RPM limit.
+ */
+function tryReserveModelSlot_(tier) {
+  var lock = LockService.getScriptLock();
+  lock.waitLock(5000);
+  try {
+    var props = PropertiesService.getScriptProperties();
+    var now = Date.now();
+    if (tier === 'primary') {
+      if (CacheService.getScriptCache().get('ai_pri_cd')) {
+        return { allowed: false, reason: 'primary_cooldown' };
+      }
+      var priKey = modelUsageKey_('primary');
+      var priUsed = Number(props.getProperty(priKey) || 0);
+      if (priUsed >= getPrimaryDailyCap_()) {
+        return { allowed: false, reason: 'primary_daily_cap' };
+      }
+      var lastMs = Number(props.getProperty('ai_pri_last_ms') || 0);
+      if (lastMs && (now - lastMs) < MIN_PRIMARY_INTERVAL_MS) {
+        return { allowed: false, reason: 'primary_rpm_guard' };
+      }
+      props.setProperty(priKey, String(priUsed + 1));
+      props.setProperty('ai_pri_last_ms', String(now));
+      return { allowed: true, model: getPrimaryGeminiModel_() };
+    }
+
+    var fbKey = modelUsageKey_('fallback');
+    var fbUsed = Number(props.getProperty(fbKey) || 0);
+    if (fbUsed >= getFallbackDailyCap_()) {
+      return { allowed: false, reason: 'fallback_daily_cap' };
+    }
+    props.setProperty(fbKey, String(fbUsed + 1));
+    return { allowed: true, model: getFallbackGeminiModel_() };
+  } finally {
+    lock.releaseLock();
+  }
 }
 
 function getSyncToken_() {

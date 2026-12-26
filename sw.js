@@ -1,4 +1,4 @@
-const SHELL_CACHE = 'hv-shell-v6';
+const SHELL_CACHE = 'hv-shell-v7';
 const DICT_CACHE = 'hv-dict-v2';
 
 const APP_SHELL_ASSETS = [

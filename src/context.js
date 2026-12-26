@@ -432,9 +432,130 @@ export async function fetchAiExample(apiUrl, payload = {}, options = {}) {
 }
 
 /**
- * Resolves the best example sentence for a word:
+ * Calls the GAS backend `ai_example_batch` action (packs 25-50 words per Gemini Helium call,
+ * automatically falling back to gemini-3.5-flash-lite on cap/RPM/429/error).
+ * Never throws on network/timeout/HTTP failure.
+ */
+export async function fetchAiExampleBatch(apiUrl, items = [], options = {}) {
+  const list = Array.isArray(items) ? items : [];
+  if (!apiUrl || !list.length) {
+    return {
+      ok: false,
+      status: 0,
+      retryable: false,
+      reason: 'missing_args',
+      error: 'Missing apiUrl or items',
+      modelUsed: '',
+      modelTier: '',
+      fallbackModelUsed: '',
+      switchedFromPrimary: false,
+      switchedReason: '',
+      results: [],
+      missing: list,
+      matchedCount: 0,
+      missingCount: list.length,
+      repairedMissingCount: 0,
+      primaryQuotaRemaining: null,
+      primaryDailyCap: null,
+      fallbackQuotaRemaining: null,
+      fallbackDailyCap: null,
+    };
+  }
+  const baseFetch = options.fetchImpl || globalThis.fetch;
+  const timeoutMs = options.timeoutMs || 45000;
+  const signal = options.signal;
+  const wrappedFetch = (url, init) => fetchWithTimeoutInit(
+    baseFetch,
+    url,
+    signal ? { ...init, signal } : init,
+    timeoutMs,
+  );
+  try {
+    const res = await postGasAction(
+      apiUrl,
+      {
+        action: 'ai_example_batch',
+        items: list,
+        save: options.save !== false,
+        force: Boolean(options.force),
+        modelTier: options.modelTier || 'auto',
+      },
+      { fetchImpl: wrappedFetch, token: options.token || '' },
+    );
+    if (!res || typeof res !== 'object') {
+      return {
+        ok: false,
+        status: 0,
+        retryable: true,
+        reason: 'invalid_response',
+        error: 'Invalid batch response from backend',
+        modelUsed: '',
+        modelTier: '',
+        fallbackModelUsed: '',
+        switchedFromPrimary: false,
+        switchedReason: '',
+        results: [],
+        missing: list,
+        matchedCount: 0,
+        missingCount: list.length,
+        repairedMissingCount: 0,
+        primaryQuotaRemaining: null,
+        primaryDailyCap: null,
+        fallbackQuotaRemaining: null,
+        fallbackDailyCap: null,
+      };
+    }
+    return {
+      ok: Boolean(res.ok),
+      status: Number(res.status || 0),
+      retryable: Boolean(res.retryable),
+      reason: String(res.reason || ''),
+      error: String(res.error || ''),
+      modelUsed: String(res.modelUsed || ''),
+      modelTier: String(res.modelTier || ''),
+      fallbackModelUsed: String(res.fallbackModelUsed || ''),
+      switchedFromPrimary: Boolean(res.switchedFromPrimary),
+      switchedReason: String(res.switchedReason || ''),
+      results: Array.isArray(res.results) ? res.results : [],
+      missing: Array.isArray(res.missing) ? res.missing : [],
+      matchedCount: Number(res.matchedCount || 0),
+      missingCount: Number(res.missingCount || 0),
+      repairedMissingCount: Number(res.repairedMissingCount || 0),
+      primaryQuotaRemaining: res.primaryQuotaRemaining !== undefined && res.primaryQuotaRemaining !== null ? Number(res.primaryQuotaRemaining) : null,
+      primaryDailyCap: res.primaryDailyCap !== undefined && res.primaryDailyCap !== null ? Number(res.primaryDailyCap) : null,
+      fallbackQuotaRemaining: res.fallbackQuotaRemaining !== undefined && res.fallbackQuotaRemaining !== null ? Number(res.fallbackQuotaRemaining) : null,
+      fallbackDailyCap: res.fallbackDailyCap !== undefined && res.fallbackDailyCap !== null ? Number(res.fallbackDailyCap) : null,
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      status: 0,
+      retryable: true,
+      reason: err?.name === 'AbortError' ? 'timeout' : 'network_error',
+      error: String(err?.message || err || 'Network error'),
+      modelUsed: '',
+      modelTier: '',
+      fallbackModelUsed: '',
+      switchedFromPrimary: false,
+      switchedReason: '',
+      results: [],
+      missing: list,
+      matchedCount: 0,
+      missingCount: list.length,
+      repairedMissingCount: 0,
+      primaryQuotaRemaining: null,
+      primaryDailyCap: null,
+      fallbackQuotaRemaining: null,
+      fallbackDailyCap: null,
+    };
+  }
+}
+
+/**
+ * Resolves the best example sentence for a single word:
  *  1. Existing user original sentence (`context_source === 'user'`) always wins and never calls AI.
- *  2. Backend Gemini `ai_example` when enabled (`allowAi && aiEnabled && apiUrl`).
+ *  2. Backend Gemini `ai_example` (defaults to `fallback` tier = gemini-3.5-flash-lite so Helium
+ *     stays reserved for bulk 25-50 word batches) when enabled.
  *  3. 3-source CORS-verified dictionary cascade (`dictionaryapi.dev` → `Wiktionary` → `Tatoeba`).
  */
 export async function resolveBestExample(word, options = {}) {
@@ -473,6 +594,7 @@ export async function resolveBestExample(word, options = {}) {
       pos: options.pos || '',
       save: options.save !== false,
       force: Boolean(options.force),
+      modelTier: options.modelTier || 'fallback',
     };
     if (options.actionId) payload.action_id = options.actionId;
 

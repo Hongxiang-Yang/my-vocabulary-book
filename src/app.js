@@ -30,6 +30,7 @@ import {
 } from './sync.js';
 import {
   extractContainingSentence,
+  fetchAiExampleBatch,
   fetchDictionaryContext,
   formatContextSourceBadge,
   highlightTargetInSentence,
@@ -42,6 +43,10 @@ import {
 const API_URL = 'https://script.google.com/macros/s/AKfycbwxWjvL0dOFZKD3q0i0e2rrKqNZTo90HSa3szxh9Y68OMMTDiTYrN_R6RKdgyUouEha/exec';
 const FIXTURE_MODE = new URLSearchParams(window.location.search).get('fixture') === '1';
 const STORAGE_PREFIX = FIXTURE_MODE ? 'hv-v2-fixture' : 'hv-v2';
+const AI_BULK_BATCH_SIZE = 35;      // Pack 25-50 words per Gemini Helium request
+const AI_PRIMARY_MIN_BATCH = 10;    // Save Helium RPD for bulk chunks; tiny tails use 3.5 Flash-Lite
+const AI_PRIMARY_SPACING_MS = 13000; // Protects Helium 5 RPM free tier (<= 4.6 RPM)
+const AI_FALLBACK_SPACING_MS = 4000; // Protects 3.5 Flash-Lite 15 RPM free tier
 
 const KEYS = {
   RECORDS: `${STORAGE_PREFIX}-records`,
@@ -80,6 +85,11 @@ const state = {
   backendV2Ready: false,
   backendAiEnabled: false,
   aiQuotaRemaining: null,
+  primaryQuotaRemaining: null,
+  primaryDailyCap: null,
+  fallbackQuotaRemaining: null,
+  fallbackDailyCap: null,
+  aiBatchSize: AI_BULK_BATCH_SIZE,
   isOnline: navigator.onLine,
   isSyncing: false,
   pwaStatus: '未启用',
@@ -440,7 +450,7 @@ function registerServiceWorker() {
   if (location.protocol !== 'https:' && !isLocal) { state.pwaStatus = '需 HTTPS 才可启用离线缓存'; return; }
   navigator.serviceWorker.register('./sw.js', { scope: './' })
     .then(reg => {
-      state.pwaStatus = reg.active ? '离线缓存已就绪（hv-shell-v6）' : '离线缓存安装中…';
+      state.pwaStatus = reg.active ? '离线缓存已就绪（hv-shell-v7）' : '离线缓存安装中…';
       if (reg.waiting) state.pwaStatus = '检测到新版本，刷新页面生效';
       renderMe();
     })
@@ -553,13 +563,23 @@ async function probeBackendV2() {
     const res = await postGasAction(API_URL, { action: 'ping' });
     state.backendV2Ready = Boolean(res?.ok && res?.pong && Number(res?.schemaVersion) >= SCHEMA_VERSION);
     state.backendAiEnabled = Boolean(state.backendV2Ready && res?.aiEnabled);
-    state.aiQuotaRemaining = res?.aiQuotaRemaining !== undefined && res?.aiQuotaRemaining !== null
-      ? Number(res.aiQuotaRemaining)
-      : null;
+    state.primaryQuotaRemaining = res?.primaryQuotaRemaining !== undefined && res?.primaryQuotaRemaining !== null
+      ? Number(res.primaryQuotaRemaining)
+      : (res?.aiQuotaRemaining !== undefined && res?.aiQuotaRemaining !== null ? Number(res.aiQuotaRemaining) : null);
+    state.primaryDailyCap = res?.primaryDailyCap !== undefined && res?.primaryDailyCap !== null ? Number(res.primaryDailyCap) : null;
+    state.fallbackQuotaRemaining = res?.fallbackQuotaRemaining !== undefined && res?.fallbackQuotaRemaining !== null ? Number(res.fallbackQuotaRemaining) : null;
+    state.fallbackDailyCap = res?.fallbackDailyCap !== undefined && res?.fallbackDailyCap !== null ? Number(res.fallbackDailyCap) : null;
+    state.aiQuotaRemaining = state.primaryQuotaRemaining;
+    const rawBatch = Number(res?.batchSizeDefault || AI_BULK_BATCH_SIZE);
+    state.aiBatchSize = Math.max(25, Math.min(50, Number.isFinite(rawBatch) ? Math.floor(rawBatch) : AI_BULK_BATCH_SIZE));
   } catch {
     state.backendV2Ready = false;
     state.backendAiEnabled = false;
     state.aiQuotaRemaining = null;
+    state.primaryQuotaRemaining = null;
+    state.primaryDailyCap = null;
+    state.fallbackQuotaRemaining = null;
+    state.fallbackDailyCap = null;
   }
   renderSyncUI();
   if (state.backendV2Ready && state.pendingActions.length) void flushQueue();
@@ -1055,6 +1075,59 @@ function renderLibrary() {
   });
 }
 
+function sleepRespectingPause(ms) {
+  const step = 250;
+  let waited = 0;
+  return new Promise(resolve => {
+    const tick = () => {
+      if (state.backfillPaused || waited >= ms) {
+        resolve();
+        return;
+      }
+      const next = Math.min(step, ms - waited);
+      waited += next;
+      setTimeout(tick, next);
+    };
+    tick();
+  });
+}
+
+function updateDualQuotaState(res) {
+  if (!res) return;
+  if (res.primaryQuotaRemaining !== null && res.primaryQuotaRemaining !== undefined) {
+    state.primaryQuotaRemaining = res.primaryQuotaRemaining;
+    state.aiQuotaRemaining = res.primaryQuotaRemaining;
+  }
+  if (res.primaryDailyCap !== null && res.primaryDailyCap !== undefined) state.primaryDailyCap = res.primaryDailyCap;
+  if (res.fallbackQuotaRemaining !== null && res.fallbackQuotaRemaining !== undefined) state.fallbackQuotaRemaining = res.fallbackQuotaRemaining;
+  if (res.fallbackDailyCap !== null && res.fallbackDailyCap !== undefined) state.fallbackDailyCap = res.fallbackDailyCap;
+}
+
+function applyBatchResultsToChunk(chunkRecords, results) {
+  const byId = new Map(chunkRecords.map(r => [r.id, r]));
+  const byWord = new Map(chunkRecords.map(r => [String(r.word || '').trim().toLowerCase(), r]));
+  const resolvedIds = new Set();
+  let addedCount = 0;
+
+  for (const item of results || []) {
+    if (!item || !item.ok) continue;
+    const rec = (item.id && byId.get(item.id)) || byWord.get(String(item.word || '').trim().toLowerCase());
+    if (!rec) continue;
+    resolvedIds.add(rec.id);
+    if (item.skipped) continue;
+    if (!item.sentence || rec.context_source === 'user' || String(rec.context_sentence || '').trim()) continue;
+    applyResolvedExampleToRecord(rec, {
+      example: item.sentence,
+      context_source: 'ai',
+      record: item.record || null,
+    }, { queue: !FIXTURE_MODE });
+    addedCount += 1;
+  }
+
+  const remaining = chunkRecords.filter(r => !resolvedIds.has(r.id) && r.context_source !== 'user' && !String(r.context_sentence || '').trim());
+  return { addedCount, resolvedIds, remaining };
+}
+
 async function runBatchBackfill() {
   if (state.isBackfilling) {
     state.backfillPaused = true;
@@ -1071,74 +1144,135 @@ async function runBatchBackfill() {
   els.backfillRunBtn.textContent = '暂停';
 
   let useAi = Boolean(!FIXTURE_MODE && state.backendV2Ready && state.backendAiEnabled && state.isOnline);
+  const dictFallbackQueue = [];
   let checked = 0;
   let added = 0;
   let stoppedForPause = false;
   let fellBackNote = '';
 
+  const batchSize = Math.max(25, Math.min(50, Number(state.aiBatchSize || AI_BULK_BATCH_SIZE)));
   let idx = 0;
-  while (idx < targets.length) {
+
+  while (idx < targets.length && useAi) {
     if (state.backfillPaused) {
       stoppedForPause = true;
       break;
     }
 
-    if (useAi) {
-      const rec = targets[idx];
-      idx += 1;
-      if (rec.context_source === 'user' || String(rec.context_sentence || '').trim()) {
-        checked += 1;
-        continue;
+    const rawChunk = targets.slice(idx, idx + batchSize);
+    idx += rawChunk.length;
+    const chunk = rawChunk.filter(r => r.context_source !== 'user' && !String(r.context_sentence || '').trim());
+    if (!chunk.length) {
+      checked += rawChunk.length;
+      continue;
+    }
+
+    const payloadItems = chunk.map(r => ({
+      id: r.id,
+      word: r.word,
+      meaning: r.short_meaning || '',
+      pos: r.pos || '',
+    }));
+    const requestedTier = chunk.length >= AI_PRIMARY_MIN_BATCH ? 'auto' : 'fallback';
+    const res = await fetchAiExampleBatch(API_URL, payloadItems, {
+      save: true,
+      force: false,
+      modelTier: requestedTier,
+    });
+    updateDualQuotaState(res);
+
+    let stillMissing = chunk;
+    if (res.ok || (Array.isArray(res.results) && res.results.length)) {
+      const applied = applyBatchResultsToChunk(chunk, res.results);
+      added += applied.addedCount;
+      checked += applied.resolvedIds.size;
+      stillMissing = applied.remaining;
+    }
+
+    if (!res.ok) {
+      if (res.reason === 'missing_api_key' || res.reason === 'quota_exceeded' || res.reason === 'bad_request') {
+        useAi = false;
+        if (res.reason === 'missing_api_key') state.backendAiEnabled = false;
+        fellBackNote = res.reason === 'quota_exceeded' ? '（今日额度已满，其余已改用词典兜底）' : '（其余已改用词典兜底）';
       }
-      const res = await resolveBestExample(rec.word, {
-        id: rec.id,
-        apiUrl: API_URL,
-        aiEnabled: true,
-        meaning: rec.short_meaning,
-        pos: rec.pos,
+      dictFallbackQueue.push(...stillMissing);
+    } else if (
+      stillMissing.length > 0
+      && res.modelTier === 'primary'
+      && (state.fallbackQuotaRemaining === null || state.fallbackQuotaRemaining > 0)
+      && !state.backfillPaused
+    ) {
+      // Missing/misaligned words only — never re-send already valid words.
+      const repairItems = stillMissing.map(r => ({
+        id: r.id,
+        word: r.word,
+        meaning: r.short_meaning || '',
+        pos: r.pos || '',
+      }));
+      const repairRes = await fetchAiExampleBatch(API_URL, repairItems, {
         save: true,
         force: false,
-        cache: state.contextCache,
+        modelTier: 'fallback',
       });
-      if (res.aiQuotaRemaining !== null) state.aiQuotaRemaining = res.aiQuotaRemaining;
-      if (res.aiAttempted && (res.aiStatus === 429 || res.aiReason === 'quota_exceeded' || res.aiReason === 'missing_api_key' || res.aiReason === 'bad_request')) {
-        useAi = false;
-        if (res.aiReason === 'missing_api_key') state.backendAiEnabled = false;
-        fellBackNote = res.aiReason === 'quota_exceeded' ? '（今日额度已满，其余已改用词典兜底）' : '（其余已改用词典兜底）';
+      updateDualQuotaState(repairRes);
+      if (repairRes.ok || (Array.isArray(repairRes.results) && repairRes.results.length)) {
+        const repaired = applyBatchResultsToChunk(stillMissing, repairRes.results);
+        added += repaired.addedCount;
+        checked += repaired.resolvedIds.size;
+        stillMissing = repaired.remaining;
       }
-      if (res.example && rec.context_source !== 'user' && !String(rec.context_sentence || '').trim()) {
-        applyResolvedExampleToRecord(rec, res, { queue: !FIXTURE_MODE });
+      if (!repairRes.ok && repairRes.reason === 'quota_exceeded') {
+        useAi = false;
+        fellBackNote = '（今日额度已满，其余已改用词典兜底）';
+      }
+      if (stillMissing.length) dictFallbackQueue.push(...stillMissing);
+    } else if (stillMissing.length) {
+      dictFallbackQueue.push(...stillMissing);
+    }
+
+    writeContextCache(state.contextCache);
+    persistState();
+    els.backfillSub.textContent = `已检查 ${checked} / ${targets.length} · 已补齐 ${added} 句`;
+
+    if (idx < targets.length && useAi && !state.backfillPaused) {
+      const nextLen = Math.min(batchSize, targets.length - idx);
+      const waitMs = (res.modelTier === 'primary' && nextLen >= AI_PRIMARY_MIN_BATCH)
+        ? AI_PRIMARY_SPACING_MS
+        : AI_FALLBACK_SPACING_MS;
+      await sleepRespectingPause(waitMs);
+    }
+  }
+
+  if (!stoppedForPause && idx < targets.length) {
+    dictFallbackQueue.push(...targets.slice(idx));
+  }
+
+  let dIdx = 0;
+  while (dIdx < dictFallbackQueue.length && !stoppedForPause) {
+    if (state.backfillPaused) {
+      stoppedForPause = true;
+      break;
+    }
+    const chunk = dictFallbackQueue.slice(dIdx, dIdx + 2);
+    dIdx += chunk.length;
+    const results = await Promise.all(chunk.map(r => fetchDictionaryContext(r.word, { cache: state.contextCache })));
+    results.forEach((info, cIdx) => {
+      const rec = chunk[cIdx];
+      if (info.example && rec.context_source !== 'user' && !String(rec.context_sentence || '').trim()) {
+        applyResolvedExampleToRecord(rec, {
+          example: info.example,
+          context_source: 'dictionary',
+          phonetic: info.phonetic || '',
+        }, { queue: !FIXTURE_MODE });
         added += 1;
       }
-      checked += 1;
-      writeContextCache(state.contextCache);
-      persistState();
-      els.backfillSub.textContent = `已检查 ${checked} / ${targets.length} · 已补齐 ${added} 句`;
-      if (idx < targets.length && !state.backfillPaused) {
-        await new Promise(resolve => setTimeout(resolve, useAi ? 400 : 200));
-      }
-    } else {
-      const chunk = targets.slice(idx, idx + 2);
-      idx += chunk.length;
-      const results = await Promise.all(chunk.map(r => fetchDictionaryContext(r.word, { cache: state.contextCache })));
-      results.forEach((info, cIdx) => {
-        const rec = chunk[cIdx];
-        if (info.example && rec.context_source !== 'user' && !String(rec.context_sentence || '').trim()) {
-          applyResolvedExampleToRecord(rec, {
-            example: info.example,
-            context_source: 'dictionary',
-            phonetic: info.phonetic || '',
-          }, { queue: !FIXTURE_MODE });
-          added += 1;
-        }
-      });
-      checked += chunk.length;
-      writeContextCache(state.contextCache);
-      persistState();
-      els.backfillSub.textContent = `已检查 ${checked} / ${targets.length} · 已补齐 ${added} 句`;
-      if (idx < targets.length && !state.backfillPaused) {
-        await new Promise(resolve => setTimeout(resolve, 200));
-      }
+    });
+    checked += chunk.length;
+    writeContextCache(state.contextCache);
+    persistState();
+    els.backfillSub.textContent = `已检查 ${checked} / ${targets.length} · 已补齐 ${added} 句`;
+    if (dIdx < dictFallbackQueue.length && !state.backfillPaused) {
+      await sleepRespectingPause(200);
     }
   }
 
