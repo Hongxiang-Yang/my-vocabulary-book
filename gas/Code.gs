@@ -10,6 +10,13 @@
  *    When `SYNC_TOKEN` is unset/empty, auth check is disabled so existing Easydict keeps working.
  *    Note: GAS Web Apps cannot read custom HTTP headers in doGet/doPost; tokens must be passed
  *    via `?token=...` query param or JSON POST body `{ token: "..." }`.
+ * 5. Optional Gemini AI example generation (Item ⑤ — never commit real API keys):
+ *    Project Settings -> Script Properties:
+ *    - Add `GEMINI_API_KEY` (required to enable `ai_example` / `ai_example_batch`).
+ *    - Optional `GEMINI_MODEL` (defaults to `gemini-3.5-flash-lite`).
+ *    - Optional `GEMINI_DAILY_CAP` (defaults to `150` successful generations per UTC day).
+ *    When `GEMINI_API_KEY` is unset/empty, `ping` returns `aiEnabled: false` and frontend
+ *    falls back cleanly to the 3-source dictionary cascade.
  */
 
 var LEGACY_HEADERS = [
@@ -33,6 +40,10 @@ var META_HARD_LIMIT_CHARS = 45000; // Google Sheets cell hard limit is 50,000 ch
 var MAX_REVIEW_LOG_ITEMS = 30;
 var MAX_LAST_ACTION_IDS = 20;
 var GLOBAL_ACTION_CACHE_TTL_SEC = 60 * 60 * 6; // 6 hours
+var DEFAULT_GEMINI_MODEL = 'gemini-3.5-flash-lite';
+var DEFAULT_GEMINI_DAILY_CAP = 150;
+var MAX_AI_BATCH_ITEMS = 5;
+var AI_BATCH_TIME_BUDGET_MS = 22000; // Leave headroom under GAS Web App execution limits
 
 function doGet(e) {
   var params = (e && e.parameter) || {};
@@ -84,7 +95,13 @@ function isProtectedWrite_(payload) {
   if (action === 'ping' || action === 'list' || action === 'lookup' || !action) {
     return false;
   }
-  if (action === 'delete' || action === 'patch_meta' || action === 'batch') {
+  if (
+    action === 'delete'
+    || action === 'patch_meta'
+    || action === 'batch'
+    || action === 'ai_example'
+    || action === 'ai_example_batch'
+  ) {
     return true;
   }
   if (payload && (payload.meta_json || payload.meta)) {
@@ -102,6 +119,9 @@ function dispatchAction_(payload) {
       pong: true,
       schemaVersion: SCHEMA_VERSION,
       authEnabled: Boolean(getSyncToken_()),
+      aiEnabled: Boolean(getGeminiApiKey_()),
+      geminiModel: getGeminiModel_(),
+      aiQuotaRemaining: getAiQuotaRemaining_(),
       serverTime: new Date().toISOString(),
     };
   }
@@ -112,6 +132,14 @@ function dispatchAction_(payload) {
       return { ok: true, result: lookupYoudao_(payload.lookupWord || payload.word || '') };
     }
     return { ok: false, error: 'lookupYoudao_ not defined in this GAS project' };
+  }
+
+  // Handle Gemini calls outside the global lock so UrlFetch latency does not block Sheet writes.
+  if (action === 'ai_example') {
+    return handleAiExample_(payload);
+  }
+  if (action === 'ai_example_batch') {
+    return handleAiExampleBatch_(payload);
   }
 
   var lock = LockService.getScriptLock();
@@ -267,12 +295,20 @@ function checkMetaConflict_(existingMeta, incomingMeta) {
 
 function mergeMeta_(existingMeta, incomingMeta, actionId, nowIso) {
   var merged = cloneObj_(existingMeta);
+  var existingHasUserCtx = existingMeta.context_source === 'user' && Boolean(String(existingMeta.context_sentence || '').trim());
+  var incomingCtxSource = String(incomingMeta.context_source || '');
+  var blockLowerPriorityCtx = existingHasUserCtx && (incomingCtxSource === 'ai' || incomingCtxSource === 'dictionary');
+
   Object.keys(incomingMeta).forEach(function (key) {
     if (key === 'review_log' || key === 'lastActionIds') return;
+    if (blockLowerPriorityCtx && (key === 'context_sentence' || key === 'context_source')) return;
     if (incomingMeta[key] !== undefined) {
       merged[key] = incomingMeta[key];
     }
   });
+  if (existingMeta.source_ref && !merged.source_ref) {
+    merged.source_ref = existingMeta.source_ref;
+  }
 
   merged.schemaVersion = SCHEMA_VERSION;
   merged.metaRev = Math.max(Number(existingMeta.metaRev || 0), Number(incomingMeta.metaRev || 0)) + 1;
@@ -424,6 +460,345 @@ function hasGlobalActionId_(actionId) {
 function recordGlobalActionId_(actionId) {
   if (!actionId) return;
   CacheService.getScriptCache().put('act:' + actionId, '1', GLOBAL_ACTION_CACHE_TTL_SEC);
+}
+
+function handleAiExampleBatch_(payload) {
+  var items = typeof payload.items === 'string' ? JSON.parse(payload.items) : (payload.items || []);
+  if (!Array.isArray(items)) {
+    return { ok: false, error: 'items must be an array' };
+  }
+  var limit = Math.min(items.length, MAX_AI_BATCH_ITEMS);
+  var results = [];
+  var stoppedReason = '';
+  var startMs = Date.now();
+
+  for (var i = 0; i < limit; i++) {
+    if (i > 0 && (Date.now() - startMs) >= AI_BATCH_TIME_BUDGET_MS) {
+      stoppedReason = 'time_budget';
+      break;
+    }
+    var res = handleAiExample_(items[i] || {});
+    results.push(res);
+    if (!res.ok && (res.status === 429 || res.reason === 'quota_exceeded' || res.reason === 'missing_api_key')) {
+      stoppedReason = res.reason || 'rate_limited';
+      break;
+    }
+    if (i < limit - 1) {
+      Utilities.sleep(250);
+    }
+  }
+  return {
+    ok: true,
+    results: results,
+    processed: results.length,
+    stoppedReason: stoppedReason,
+    aiQuotaRemaining: getAiQuotaRemaining_(),
+  };
+}
+
+function handleAiExample_(payload) {
+  var actionId = String(payload.action_id || '').trim();
+  var word = String(payload.word || '').trim();
+  var meaning = String(payload.meaning || payload.short_meaning || '').trim();
+  var pos = String(payload.pos || '').trim();
+  var shouldSave = payload.save !== false;
+  var force = Boolean(payload.force);
+  var hasTargetRow = Boolean(payload.id || word);
+
+  if (!word) {
+    return { ok: false, error: 'word is required', action_id: actionId };
+  }
+
+  var apiKey = getGeminiApiKey_();
+  if (!apiKey) {
+    return { ok: false, reason: 'missing_api_key', retryable: false, error: 'GEMINI_API_KEY not configured in Script Properties', action_id: actionId };
+  }
+
+  if (actionId && hasGlobalActionId_(actionId)) {
+    return { ok: true, duplicate: true, action_id: actionId, word: word };
+  }
+
+  // Never overwrite a user's original reading sentence (user context always wins).
+  if (shouldSave && hasTargetRow) {
+    var preCheck = findRecordReadOnly_(payload.id, word);
+    if (preCheck) {
+      var preMeta = parseMetaSafe_(preCheck.meta_json);
+      if (preMeta.context_source === 'user' && preMeta.context_sentence) {
+        return {
+          ok: true,
+          skipped: true,
+          reason: 'user_context_exists',
+          word: word,
+          sentence: preMeta.context_sentence,
+          record: preCheck,
+          action_id: actionId,
+        };
+      }
+      if (!force && preMeta.context_source === 'ai' && preMeta.context_sentence) {
+        return {
+          ok: true,
+          skipped: true,
+          reason: 'context_exists',
+          word: word,
+          sentence: preMeta.context_sentence,
+          record: preCheck,
+          action_id: actionId,
+          aiQuotaRemaining: getAiQuotaRemaining_(),
+        };
+      }
+      if (!meaning && preMeta.short_meaning) meaning = String(preMeta.short_meaning);
+      if (!pos && preMeta.pos) pos = String(preMeta.pos);
+    }
+  }
+
+  if (getAiQuotaRemaining_() <= 0) {
+    return { ok: false, reason: 'quota_exceeded', retryable: false, status: 429, error: 'Daily Gemini quota cap reached', action_id: actionId };
+  }
+
+  var gen = callGeminiForExample_(apiKey, word, meaning, pos);
+  if (!gen.ok) {
+    return {
+      ok: false,
+      word: word,
+      status: gen.status || 0,
+      retryable: Boolean(gen.retryable),
+      reason: gen.reason || 'gemini_error',
+      error: gen.error || 'Gemini generation failed',
+      action_id: actionId,
+    };
+  }
+
+  incrementAiUsage_();
+
+  if (!shouldSave) {
+    return {
+      ok: true,
+      saved: false,
+      word: word,
+      sentence: gen.sentence,
+      action_id: actionId,
+      aiQuotaRemaining: getAiQuotaRemaining_(),
+    };
+  }
+
+  // Acquire script lock only for the brief Sheet write-back.
+  var lock = LockService.getScriptLock();
+  lock.waitLock(10000);
+  try {
+    var sheet = ensureSheetAndHeaders_();
+    var headers = readHeaders_(sheet);
+    var rows = readDataRows_(sheet, headers.length);
+    var matchIndex = findRowIndex_(rows, headers, payload.id, word);
+    if (matchIndex < 0) {
+      return {
+        ok: true,
+        saved: false,
+        word: word,
+        sentence: gen.sentence,
+        action_id: actionId,
+        aiQuotaRemaining: getAiQuotaRemaining_(),
+      };
+    }
+
+    var existingRecord = rowToRecord_(rows[matchIndex], headers);
+    var existingMeta = parseMetaSafe_(existingRecord.meta_json);
+    // Double-check under lock in case user saved an original sentence concurrently.
+    if (existingMeta.context_source === 'user' && existingMeta.context_sentence) {
+      return {
+        ok: true,
+        skipped: true,
+        reason: 'user_context_exists',
+        word: word,
+        sentence: existingMeta.context_sentence,
+        record: existingRecord,
+        action_id: actionId,
+      };
+    }
+
+    var nowIso = new Date().toISOString();
+    var mergedMeta = cloneObj_(existingMeta);
+    mergedMeta.schemaVersion = SCHEMA_VERSION;
+    mergedMeta.metaRev = Number(existingMeta.metaRev || 0) + 1;
+    mergedMeta.updated_at = nowIso;
+    mergedMeta.context_sentence = gen.sentence;
+    mergedMeta.context_source = 'ai';
+
+    var actionIds = (existingMeta.lastActionIds || []).slice();
+    if (actionId) actionIds.push(actionId);
+    mergedMeta.lastActionIds = dedupeStrings_(actionIds).slice(-MAX_LAST_ACTION_IDS);
+
+    existingRecord.meta_json = serializeMetaWithCap_(mergedMeta);
+    writeRow_(sheet, matchIndex + 2, headers, existingRecord);
+    recordGlobalActionId_(actionId);
+
+    return {
+      ok: true,
+      saved: true,
+      word: word,
+      sentence: gen.sentence,
+      record: existingRecord,
+      action_id: actionId,
+      aiQuotaRemaining: getAiQuotaRemaining_(),
+    };
+  } finally {
+    lock.releaseLock();
+  }
+}
+
+function callGeminiForExample_(apiKey, word, meaning, pos) {
+  var model = getGeminiModel_();
+  var endpoint = 'https://generativelanguage.googleapis.com/v1beta/models/' + encodeURIComponent(model) + ':generateContent';
+
+  var promptLines = [
+    'You are writing ONE natural English example sentence for a personal vocabulary notebook.',
+    'Reader profile: a PhD researcher at the University of Glasgow working on social VR, avatar identity, human-computer interaction, and academic reading/writing.',
+    'Goal: craft a vivid, idiomatic, memorable sentence (12-26 words) that fits either academic writing/social VR research OR everyday doctoral life in Glasgow/UK.',
+    'Target word/phrase: "' + word + '"',
+  ];
+  if (pos) promptLines.push('Part of speech: ' + pos);
+  if (meaning) promptLines.push('Intended meaning (Chinese gloss): ' + meaning);
+  promptLines.push('Rules:');
+  promptLines.push('- Must use the exact target word (or a natural inflection) accurately with the intended meaning.');
+  promptLines.push('- Sound natural and specific, never generic filler or textbook clichés.');
+  promptLines.push('- Return JSON only: {"sentence": "..."} with no extra commentary or markdown.');
+
+  var body = {
+    contents: [
+      {
+        role: 'user',
+        parts: [{ text: promptLines.join('\n') }],
+      },
+    ],
+    generationConfig: {
+      responseMimeType: 'application/json',
+      responseSchema: {
+        type: 'OBJECT',
+        properties: {
+          sentence: { type: 'STRING' },
+        },
+        required: ['sentence'],
+      },
+      maxOutputTokens: 256,
+    },
+  };
+
+  var response;
+  try {
+    response = UrlFetchApp.fetch(endpoint, {
+      method: 'post',
+      contentType: 'application/json',
+      headers: {
+        'x-goog-api-key': apiKey,
+      },
+      payload: JSON.stringify(body),
+      muteHttpExceptions: true,
+    });
+  } catch (err) {
+    var msg = String(err && err.message ? err.message : err);
+    var isQuota = /too many times|quota|limit/i.test(msg);
+    return {
+      ok: false,
+      status: isQuota ? 429 : 0,
+      retryable: !isQuota,
+      reason: isQuota ? 'quota_exceeded' : 'fetch_error',
+      error: isQuota ? 'GAS UrlFetch quota exceeded' : ('UrlFetch failed: ' + msg),
+    };
+  }
+
+  var code = response.getResponseCode();
+  var rawText = response.getContentText() || '';
+  if (code === 429) {
+    return { ok: false, status: 429, retryable: true, reason: 'rate_limited', error: 'Gemini HTTP 429 rate limit' };
+  }
+  if (code >= 500) {
+    return { ok: false, status: code, retryable: true, reason: 'upstream_error', error: 'Gemini HTTP ' + code };
+  }
+  if (code < 200 || code >= 300) {
+    return { ok: false, status: code, retryable: false, reason: 'bad_request', error: 'Gemini HTTP ' + code };
+  }
+
+  var parsed;
+  try {
+    parsed = JSON.parse(rawText);
+  } catch (err) {
+    return { ok: false, status: code, retryable: true, reason: 'parse_error', error: 'Invalid Gemini response JSON' };
+  }
+
+  var textPart = (
+    parsed
+    && parsed.candidates
+    && parsed.candidates[0]
+    && parsed.candidates[0].content
+    && parsed.candidates[0].content.parts
+    && parsed.candidates[0].content.parts[0]
+    && parsed.candidates[0].content.parts[0].text
+  ) || '';
+
+  var sentence = extractSentenceFromModelText_(textPart);
+  if (!isValidGeneratedSentence_(sentence, word)) {
+    return { ok: false, status: code, retryable: true, reason: 'invalid_sentence', error: 'Generated sentence failed validation' };
+  }
+
+  return { ok: true, sentence: sentence };
+}
+
+function extractSentenceFromModelText_(text) {
+  var cleaned = String(text || '').replace(/```json|```/gi, '').trim();
+  if (!cleaned) return '';
+  try {
+    var obj = JSON.parse(cleaned);
+    if (obj && obj.sentence) return String(obj.sentence).replace(/\s+/g, ' ').trim();
+  } catch (err) {
+    // Fallback to raw trimmed sentence
+  }
+  return cleaned.replace(/^["“]+|["”]+$/g, '').replace(/\s+/g, ' ').trim();
+}
+
+function isValidGeneratedSentence_(sentence, word) {
+  if (!sentence || sentence.length < 18 || sentence.length > 260) return false;
+  var words = sentence.split(' ').filter(Boolean);
+  if (words.length < 4) return false;
+  var lowerWord = String(word || '').trim().toLowerCase();
+  var stem = lowerWord.slice(0, Math.max(3, Math.min(lowerWord.length, 4)));
+  var lowerSentence = sentence.toLowerCase();
+  return lowerSentence.indexOf(lowerWord) >= 0 || lowerSentence.indexOf(stem) >= 0;
+}
+
+function findRecordReadOnly_(id, word) {
+  var sheet = ensureSheetAndHeaders_();
+  var headers = readHeaders_(sheet);
+  var rows = readDataRows_(sheet, headers.length);
+  var idx = findRowIndex_(rows, headers, id, word);
+  return idx >= 0 ? rowToRecord_(rows[idx], headers) : null;
+}
+
+function getGeminiApiKey_() {
+  return PropertiesService.getScriptProperties().getProperty('GEMINI_API_KEY') || '';
+}
+
+function getGeminiModel_() {
+  return PropertiesService.getScriptProperties().getProperty('GEMINI_MODEL') || DEFAULT_GEMINI_MODEL;
+}
+
+function getAiDailyCap_() {
+  var raw = Number(PropertiesService.getScriptProperties().getProperty('GEMINI_DAILY_CAP') || DEFAULT_GEMINI_DAILY_CAP);
+  return raw > 0 ? Math.floor(raw) : DEFAULT_GEMINI_DAILY_CAP;
+}
+
+function aiUsageKey_() {
+  return 'ai_cnt_' + new Date().toISOString().slice(0, 10);
+}
+
+function getAiQuotaRemaining_() {
+  var used = Number(PropertiesService.getScriptProperties().getProperty(aiUsageKey_()) || 0);
+  return Math.max(0, getAiDailyCap_() - used);
+}
+
+function incrementAiUsage_() {
+  var props = PropertiesService.getScriptProperties();
+  var key = aiUsageKey_();
+  var used = Number(props.getProperty(key) || 0) + 1;
+  props.setProperty(key, String(used));
 }
 
 function getSyncToken_() {

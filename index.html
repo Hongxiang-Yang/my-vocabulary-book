@@ -254,7 +254,7 @@
             <div class="field-group">
               <div class="label-row">
                 <label class="field-label" for="manualSentenceInput">原句（推荐，保证复习有语境）</label>
-                <button id="manualFillExampleBtn" class="link-btn small" type="button">拉取词典例句</button>
+                <button id="manualFillExampleBtn" class="link-btn small" type="button">获取例句</button>
               </div>
               <textarea id="manualSentenceInput" class="capture-textarea compact" rows="2" placeholder="贴入包含该词的一句话"></textarea>
             </div>
@@ -297,7 +297,7 @@
           <div id="backfillCard" class="backfill-card" hidden>
             <div class="backfill-copy">
               <strong id="backfillTitle">老词语境覆盖率 —%</strong>
-              <small id="backfillSub">点击可从 Wiktionary / Tatoeba / 词典批量补齐真实例句</small>
+              <small id="backfillSub">为缺语境的词补齐贴合例句，失败自动回退词典，支持暂停续跑</small>
             </div>
             <button id="backfillRunBtn" class="small-primary" type="button">补齐例句</button>
           </div>
@@ -411,7 +411,7 @@
           <div class="field-group">
             <div class="label-row">
               <label class="field-label" for="sheetSentenceInput">原句 / 语境句</label>
-              <button id="sheetFetchExampleBtn" class="link-btn small" type="button">拉取真实词典例句</button>
+              <button id="sheetFetchExampleBtn" class="link-btn small" type="button">获取例句</button>
             </div>
             <textarea id="sheetSentenceInput" class="capture-textarea compact" rows="3" placeholder="粘贴你在阅读中遇到的原句"></textarea>
           </div>

@@ -194,16 +194,20 @@ export function mergeRecordConflict(localRecord, remoteRecord) {
   const winnerMeta = localWins ? localMeta : remoteMeta;
   const loserMeta = localWins ? remoteMeta : localMeta;
 
+  const contextRank = src => ({ user: 3, ai: 2, dictionary: 1, placeholder: 0 }[src] ?? 0);
+  const winnerHasCtx = Boolean(winnerMeta.context_sentence && String(winnerMeta.context_sentence).trim());
+  const loserHasCtx = Boolean(loserMeta.context_sentence && String(loserMeta.context_sentence).trim());
+  const pickLoserCtx = loserHasCtx && (!winnerHasCtx || contextRank(loserMeta.context_source) > contextRank(winnerMeta.context_source));
+
   const mergedMeta = {
     ...winnerMeta,
     schemaVersion: SCHEMA_VERSION,
     metaRev: Math.max(localMeta.metaRev, remoteMeta.metaRev),
     updated_at: winnerMeta.updated_at || loserMeta.updated_at,
-    // Keep non-empty user-authored context/note if winner only holds placeholder/empty
-    context_sentence: winnerMeta.context_sentence || loserMeta.context_sentence,
-    context_source: winnerMeta.context_source !== 'placeholder'
-      ? winnerMeta.context_source
-      : loserMeta.context_source,
+    // Always respect context priority: user > ai > dictionary > placeholder
+    context_sentence: pickLoserCtx ? loserMeta.context_sentence : (winnerMeta.context_sentence || loserMeta.context_sentence),
+    context_source: pickLoserCtx ? loserMeta.context_source : (winnerHasCtx ? winnerMeta.context_source : loserMeta.context_source),
+    source_ref: winnerMeta.source_ref || loserMeta.source_ref || '',
     note: winnerMeta.note || loserMeta.note,
     review_log: mergeReviewLogs(localMeta.review_log, remoteMeta.review_log),
     lastActionIds: dedupeStrings([...localMeta.lastActionIds, ...remoteMeta.lastActionIds]).slice(-LAST_ACTION_IDS_MAX_ITEMS),

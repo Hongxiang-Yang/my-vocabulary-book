@@ -1,3 +1,5 @@
+import { postGasAction } from './sync.js';
+
 const DICTIONARY_API_BASE = 'https://api.dictionaryapi.dev/api/v2/entries/en/';
 const WIKTIONARY_API_BASE = 'https://en.wiktionary.org/api/rest_v1/page/definition/';
 const TATOEBA_API_URL = 'https://api.tatoeba.org/unstable/sentences';
@@ -362,6 +364,176 @@ export function highlightTargetInSentence(sentence, targetWord) {
     segments.push({ text: text.slice(cursor), highlight: false });
   }
   return segments;
+}
+
+function fetchWithTimeoutInit(fetchImpl, url, init = {}, timeoutMs = 15000) {
+  if (init.signal || typeof AbortController === 'undefined') {
+    return fetchImpl(url, init);
+  }
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), timeoutMs);
+  return fetchImpl(url, { ...init, signal: ctrl.signal }).finally(() => clearTimeout(timer));
+}
+
+/**
+ * Calls the GAS backend `ai_example` action (Gemini API key lives solely in GAS Script Properties).
+ * Never throws: network/timeout/quota failures return `{ ok: false, retryable, reason, error }`.
+ */
+export async function fetchAiExample(apiUrl, payload = {}, options = {}) {
+  const word = String(payload.word || '').trim();
+  if (!apiUrl || !word) {
+    return { ok: false, word, skipped: false, retryable: false, status: 0, reason: 'missing_args', error: 'Missing apiUrl or word', record: null, aiQuotaRemaining: null };
+  }
+  const baseFetch = options.fetchImpl || globalThis.fetch;
+  const timeoutMs = options.timeoutMs || 15000;
+  const signal = options.signal;
+  const wrappedFetch = (url, init) => fetchWithTimeoutInit(
+    baseFetch,
+    url,
+    signal ? { ...init, signal } : init,
+    timeoutMs,
+  );
+  try {
+    const res = await postGasAction(
+      apiUrl,
+      { action: 'ai_example', ...payload, word },
+      { fetchImpl: wrappedFetch, token: options.token || '' },
+    );
+    if (!res || typeof res !== 'object') {
+      return { ok: false, word, skipped: false, retryable: true, status: 0, reason: 'invalid_response', error: 'Invalid response from backend', record: null, aiQuotaRemaining: null };
+    }
+    return {
+      ok: Boolean(res.ok),
+      word: res.word || word,
+      sentence: String(res.sentence || '').trim(),
+      skipped: Boolean(res.skipped),
+      duplicate: Boolean(res.duplicate),
+      saved: Boolean(res.saved),
+      retryable: Boolean(res.retryable),
+      status: Number(res.status || 0),
+      reason: String(res.reason || ''),
+      error: String(res.error || ''),
+      record: res.record || null,
+      aiQuotaRemaining: res.aiQuotaRemaining !== undefined && res.aiQuotaRemaining !== null ? Number(res.aiQuotaRemaining) : null,
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      word,
+      skipped: false,
+      retryable: true,
+      status: 0,
+      reason: err?.name === 'AbortError' ? 'timeout' : 'network_error',
+      error: String(err?.message || err || 'Network error'),
+      record: null,
+      aiQuotaRemaining: null,
+    };
+  }
+}
+
+/**
+ * Resolves the best example sentence for a word:
+ *  1. Existing user original sentence (`context_source === 'user'`) always wins and never calls AI.
+ *  2. Backend Gemini `ai_example` when enabled (`allowAi && aiEnabled && apiUrl`).
+ *  3. 3-source CORS-verified dictionary cascade (`dictionaryapi.dev` → `Wiktionary` → `Tatoeba`).
+ */
+export async function resolveBestExample(word, options = {}) {
+  const clean = String(word || '').trim();
+  const existingSentence = String(options.existingSentence || '').trim();
+  const existingSource = String(options.existingContextSource || '').trim();
+
+  if (existingSource === 'user' && existingSentence) {
+    return {
+      example: existingSentence,
+      context_source: 'user',
+      provider: 'user',
+      skipped: true,
+      reason: 'user_context_exists',
+      phonetic: '',
+      audioUrl: '',
+      aiAttempted: false,
+      aiError: '',
+      aiRetryable: false,
+      aiReason: 'user_context_exists',
+      aiStatus: 0,
+      aiQuotaRemaining: null,
+      record: null,
+    };
+  }
+
+  const allowAi = options.allowAi !== false;
+  const shouldTryAi = Boolean(allowAi && options.aiEnabled && options.apiUrl && clean);
+  let aiFailure = null;
+
+  if (shouldTryAi) {
+    const payload = {
+      id: options.id || '',
+      word: clean,
+      meaning: options.meaning || '',
+      pos: options.pos || '',
+      save: options.save !== false,
+      force: Boolean(options.force),
+    };
+    if (options.actionId) payload.action_id = options.actionId;
+
+    const aiRes = await fetchAiExample(options.apiUrl, payload, {
+      fetchImpl: options.fetchImpl,
+      token: options.token,
+      timeoutMs: options.aiTimeoutMs || 15000,
+      signal: options.signal,
+    });
+
+    if (aiRes.ok && aiRes.sentence) {
+      return {
+        example: aiRes.sentence,
+        context_source: aiRes.reason === 'user_context_exists' ? 'user' : 'ai',
+        provider: '',
+        skipped: aiRes.skipped,
+        reason: aiRes.reason || (aiRes.skipped ? 'skipped' : 'ok'),
+        phonetic: '',
+        audioUrl: '',
+        aiAttempted: true,
+        aiError: '',
+        aiRetryable: false,
+        aiReason: '',
+        aiStatus: 200,
+        aiQuotaRemaining: aiRes.aiQuotaRemaining,
+        record: aiRes.record || null,
+      };
+    }
+
+    aiFailure = {
+      aiError: aiRes.error || '',
+      aiRetryable: aiRes.retryable,
+      aiReason: aiRes.reason || 'ai_failed',
+      aiStatus: aiRes.status || 0,
+      aiQuotaRemaining: aiRes.aiQuotaRemaining,
+    };
+  }
+
+  const dictRes = await fetchDictionaryContext(clean, {
+    cache: options.cache || null,
+    fetchImpl: options.fetchImpl,
+    signal: options.signal,
+    timeoutMs: options.timeoutMs,
+  });
+
+  return {
+    example: dictRes.example || '',
+    context_source: dictRes.example ? 'dictionary' : 'placeholder',
+    provider: dictRes.provider || '',
+    skipped: false,
+    reason: dictRes.source || 'miss',
+    phonetic: dictRes.phonetic || '',
+    audioUrl: dictRes.audioUrl || '',
+    aiAttempted: shouldTryAi,
+    aiError: aiFailure?.aiError || '',
+    aiRetryable: Boolean(aiFailure?.aiRetryable),
+    aiReason: aiFailure?.aiReason || '',
+    aiStatus: aiFailure?.aiStatus || 0,
+    aiQuotaRemaining: aiFailure?.aiQuotaRemaining ?? null,
+    record: null,
+  };
 }
 
 export function formatContextSourceBadge(source) {

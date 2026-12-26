@@ -31,9 +31,11 @@ import {
 import {
   extractContainingSentence,
   fetchDictionaryContext,
+  formatContextSourceBadge,
   highlightTargetInSentence,
   lookupWordDetails,
   readContextCache,
+  resolveBestExample,
   writeContextCache,
 } from './context.js';
 
@@ -69,12 +71,15 @@ const state = {
   editingWordId: '',
   deleteConfirmArmed: false,
   isBackfilling: false,
+  backfillPaused: false,
   isFlipped: false,
   isEditingContext: false,
   isGradingTransition: false,
   soundEnabled: readSound(),
   theme: localStorage.getItem(KEYS.THEME) || 'system',
   backendV2Ready: false,
+  backendAiEnabled: false,
+  aiQuotaRemaining: null,
   isOnline: navigator.onLine,
   isSyncing: false,
   pwaStatus: '未启用',
@@ -435,7 +440,7 @@ function registerServiceWorker() {
   if (location.protocol !== 'https:' && !isLocal) { state.pwaStatus = '需 HTTPS 才可启用离线缓存'; return; }
   navigator.serviceWorker.register('./sw.js', { scope: './' })
     .then(reg => {
-      state.pwaStatus = reg.active ? '离线缓存已就绪（hv-shell-v5）' : '离线缓存安装中…';
+      state.pwaStatus = reg.active ? '离线缓存已就绪（hv-shell-v6）' : '离线缓存安装中…';
       if (reg.waiting) state.pwaStatus = '检测到新版本，刷新页面生效';
       renderMe();
     })
@@ -547,8 +552,14 @@ async function probeBackendV2() {
   try {
     const res = await postGasAction(API_URL, { action: 'ping' });
     state.backendV2Ready = Boolean(res?.ok && res?.pong && Number(res?.schemaVersion) >= SCHEMA_VERSION);
+    state.backendAiEnabled = Boolean(state.backendV2Ready && res?.aiEnabled);
+    state.aiQuotaRemaining = res?.aiQuotaRemaining !== undefined && res?.aiQuotaRemaining !== null
+      ? Number(res.aiQuotaRemaining)
+      : null;
   } catch {
     state.backendV2Ready = false;
+    state.backendAiEnabled = false;
+    state.aiQuotaRemaining = null;
   }
   renderSyncUI();
   if (state.backendV2Ready && state.pendingActions.length) void flushQueue();
@@ -759,15 +770,32 @@ async function fillManualExample() {
   const word = els.manualWordInput.value.trim();
   if (!word) { setInlineFeedback(els.manualFeedback, '请先输入单词。', 'bad'); return; }
   els.manualFillExampleBtn.disabled = true;
-  const ctx = await fetchDictionaryContext(word, { cache: state.contextCache });
+  const ctx = await resolveBestExample(word, {
+    apiUrl: API_URL,
+    aiEnabled: !FIXTURE_MODE && state.backendV2Ready && state.backendAiEnabled && state.isOnline,
+    meaning: els.manualMeaningInput.value.trim(),
+    pos: state.manualMeta?.pos || '',
+    save: false,
+    cache: state.contextCache,
+  });
   writeContextCache(state.contextCache);
   els.manualFillExampleBtn.disabled = false;
+  if (ctx.aiQuotaRemaining !== null) state.aiQuotaRemaining = ctx.aiQuotaRemaining;
   if (ctx.example) {
     els.manualSentenceInput.value = ctx.example;
-    els.manualSentenceInput.dataset.source = 'dictionary';
-    setInlineFeedback(els.manualFeedback, `已填入真实词典例句（${ctx.provider}）。`, 'ok');
+    els.manualSentenceInput.dataset.source = ctx.context_source;
+    state.manualMeta = {
+      ...state.manualMeta,
+      example: ctx.example,
+      context_source: ctx.context_source,
+      phonetic: ctx.phonetic || state.manualMeta?.phonetic || '',
+    };
+    const msg = ctx.context_source === 'dictionary' && ctx.provider
+      ? `已填入词典例句（${ctx.provider}）。`
+      : '已填入例句。';
+    setInlineFeedback(els.manualFeedback, msg, 'ok');
   } else {
-    setInlineFeedback(els.manualFeedback, '词典暂无该词例句，请粘贴你的阅读原句。', 'warn');
+    setInlineFeedback(els.manualFeedback, '暂无可用例句，请粘贴你的阅读原句。', 'warn');
   }
 }
 
@@ -787,15 +815,23 @@ function saveManualEntry() {
   const nowIso = now.toISOString();
   const todayKey = getStudyDayKey(now, { timeZone: STUDY_TIMEZONE, rolloverHour: STUDY_ROLLOVER_HOUR });
   const existing = findByLemmaOrWord(word);
+  const dsSource = els.manualSentenceInput.dataset.source;
   const ctxSource = sentence
-    ? (els.manualSentenceInput.dataset.source === 'dictionary' && sentence === state.manualMeta?.example ? 'dictionary' : 'user')
+    ? ((dsSource === 'dictionary' || dsSource === 'ai') && sentence === state.manualMeta?.example ? dsSource : 'user')
     : 'placeholder';
   const actionId = createActionId('man');
+  let targetRec = existing;
 
   if (existing) {
     existing.short_meaning = shortMeaning;
     existing.translation = fullText;
-    if (sentence) { existing.context_sentence = sentence; existing.context_source = ctxSource; }
+    if (sentence) {
+      // Never downgrade an existing user original sentence with an automated sentence.
+      if (!(existing.context_source === 'user' && existing.context_sentence && ctxSource !== 'user')) {
+        existing.context_sentence = sentence;
+        existing.context_source = ctxSource;
+      }
+    }
     if (sourceRef) existing.source_ref = sourceRef;
     existing.dataFlag = '';
     existing.metaRev = Number(existing.metaRev || 1) + 1;
@@ -820,6 +856,7 @@ function saveManualEntry() {
     });
     state.records.unshift(rec);
     queueMutation(actionId, 'upsert', rec);
+    targetRec = rec;
   }
 
   persistState();
@@ -832,12 +869,78 @@ function saveManualEntry() {
   state.manualMeta = {};
   updateManualSaveState();
 
+  const shouldAutoFill = Boolean(!sentence && !targetRec.context_sentence && state.isOnline && !FIXTURE_MODE);
   setInlineFeedback(
     els.manualFeedback,
-    sentence ? `已保存「${word}」（含语境句）。` : `已保存「${word}」（建议下次顺手补一句原句）。`,
+    sentence
+      ? `已保存「${word}」（含语境句）。`
+      : shouldAutoFill
+        ? `已保存「${word}」，正在后台补齐例句…`
+        : `已保存「${word}」（建议下次顺手补一句原句）。`,
     sentence ? 'ok' : 'warn',
   );
   renderSyncUI();
+  if (shouldAutoFill) {
+    void autoFillNewWordExample(targetRec.id);
+  }
+}
+
+async function autoFillNewWordExample(recordId) {
+  const initial = state.records.find(r => r.id === recordId);
+  if (!initial || initial.context_source === 'user' || String(initial.context_sentence || '').trim()) return;
+  const res = await resolveBestExample(initial.word, {
+    id: initial.id,
+    apiUrl: API_URL,
+    aiEnabled: !FIXTURE_MODE && state.backendV2Ready && state.backendAiEnabled && state.isOnline,
+    meaning: initial.short_meaning,
+    pos: initial.pos,
+    save: false,
+    cache: state.contextCache,
+  });
+  writeContextCache(state.contextCache);
+  if (res.aiQuotaRemaining !== null) state.aiQuotaRemaining = res.aiQuotaRemaining;
+  if (!res.example) return;
+
+  const latest = state.records.find(r => r.id === recordId);
+  if (!latest || latest.context_source === 'user' || String(latest.context_sentence || '').trim()) return;
+  applyResolvedExampleToRecord(latest, res);
+  persistState();
+  if (state.view === 'library') renderLibrary();
+  if (state.view === 'me') renderMe();
+  if (state.view === 'review') renderReviewCard();
+  if (state.view === 'capture') {
+    setInlineFeedback(els.manualFeedback, `已保存「${latest.word}」并自动补齐例句。`, 'ok');
+  }
+  renderSyncUI();
+}
+
+function applyResolvedExampleToRecord(rec, res, options = {}) {
+  const serverRecord = res.record;
+  if (serverRecord && serverRecord.meta_json) {
+    try {
+      const serverMeta = JSON.parse(serverRecord.meta_json);
+      rec.context_sentence = serverMeta.context_sentence || res.example;
+      rec.context_source = serverMeta.context_source || res.context_source;
+      if (serverMeta.metaRev) rec.metaRev = Number(serverMeta.metaRev);
+      if (serverMeta.updated_at) rec.updated_at = serverMeta.updated_at;
+      if (Array.isArray(serverMeta.lastActionIds)) rec.lastActionIds = serverMeta.lastActionIds;
+      rec.meta_json = serverRecord.meta_json;
+      return;
+    } catch {
+      // Fall through to local patch_meta update
+    }
+  }
+  const actionId = createActionId('ctx');
+  rec.context_sentence = res.example;
+  rec.context_source = res.context_source;
+  if (res.phonetic && !rec.phonetic) rec.phonetic = res.phonetic;
+  rec.metaRev = Number(rec.metaRev || 1) + 1;
+  rec.updated_at = new Date().toISOString();
+  rec.lastActionIds = [...(rec.lastActionIds || []), actionId].slice(-20);
+  rec.meta_json = serializeMetaWithCap(extractMetaSlice(rec)).json;
+  if (options.queue !== false) {
+    queueMutation(actionId, 'patch_meta', rec);
+  }
 }
 
 function buildNewUserRecord(opts) {
@@ -900,7 +1003,7 @@ function renderLibrary() {
   els.backfillCard.hidden = missingRecords.length === 0 && !state.isBackfilling;
   if (!state.isBackfilling) {
     els.backfillTitle.textContent = `语境覆盖率 ${pct}%（${withCtx} / ${state.records.length}）`;
-    els.backfillSub.textContent = `还有 ${missingRecords.length} 个词缺语境句，可一键拉取真实例句`;
+    els.backfillSub.textContent = `还有 ${missingRecords.length} 个词缺语境句，补齐时自动回退词典，支持暂停续跑`;
     els.backfillRunBtn.disabled = false;
     els.backfillRunBtn.textContent = '补齐例句';
   }
@@ -953,43 +1056,102 @@ function renderLibrary() {
 }
 
 async function runBatchBackfill() {
-  if (state.isBackfilling) return;
-  const targets = state.records.filter(r => !String(r.context_sentence || '').trim() && r.dataFlag !== 'needs_check');
+  if (state.isBackfilling) {
+    state.backfillPaused = true;
+    els.backfillRunBtn.disabled = true;
+    els.backfillRunBtn.textContent = '暂停中…';
+    return;
+  }
+  const targets = state.records.filter(r => !String(r.context_sentence || '').trim() && r.dataFlag !== 'needs_check' && r.context_source !== 'user');
   if (!targets.length) return;
 
   state.isBackfilling = true;
-  els.backfillRunBtn.disabled = true;
-  els.backfillRunBtn.textContent = '补齐中…';
-  let added = 0;
+  state.backfillPaused = false;
+  els.backfillRunBtn.disabled = false;
+  els.backfillRunBtn.textContent = '暂停';
 
-  for (let i = 0; i < targets.length; i += 2) {
-    const chunk = targets.slice(i, i + 2);
-    const results = await Promise.all(chunk.map(r => fetchDictionaryContext(r.word, { cache: state.contextCache })));
-    results.forEach((info, idx) => {
-      const rec = chunk[idx];
-      if (info.example) {
-        rec.context_sentence = info.example;
-        rec.context_source = 'dictionary';
-        if (info.phonetic && !rec.phonetic) rec.phonetic = info.phonetic;
-        rec.metaRev = Number(rec.metaRev || 1) + 1;
-        rec.updated_at = new Date().toISOString();
-        rec.meta_json = serializeMetaWithCap(extractMetaSlice(rec)).json;
+  let useAi = Boolean(!FIXTURE_MODE && state.backendV2Ready && state.backendAiEnabled && state.isOnline);
+  let checked = 0;
+  let added = 0;
+  let stoppedForPause = false;
+  let fellBackNote = '';
+
+  let idx = 0;
+  while (idx < targets.length) {
+    if (state.backfillPaused) {
+      stoppedForPause = true;
+      break;
+    }
+
+    if (useAi) {
+      const rec = targets[idx];
+      idx += 1;
+      if (rec.context_source === 'user' || String(rec.context_sentence || '').trim()) {
+        checked += 1;
+        continue;
+      }
+      const res = await resolveBestExample(rec.word, {
+        id: rec.id,
+        apiUrl: API_URL,
+        aiEnabled: true,
+        meaning: rec.short_meaning,
+        pos: rec.pos,
+        save: true,
+        force: false,
+        cache: state.contextCache,
+      });
+      if (res.aiQuotaRemaining !== null) state.aiQuotaRemaining = res.aiQuotaRemaining;
+      if (res.aiAttempted && (res.aiStatus === 429 || res.aiReason === 'quota_exceeded' || res.aiReason === 'missing_api_key' || res.aiReason === 'bad_request')) {
+        useAi = false;
+        if (res.aiReason === 'missing_api_key') state.backendAiEnabled = false;
+        fellBackNote = res.aiReason === 'quota_exceeded' ? '（今日额度已满，其余已改用词典兜底）' : '（其余已改用词典兜底）';
+      }
+      if (res.example && rec.context_source !== 'user' && !String(rec.context_sentence || '').trim()) {
+        applyResolvedExampleToRecord(rec, res, { queue: !FIXTURE_MODE });
         added += 1;
       }
-    });
-    const checked = Math.min(targets.length, i + chunk.length);
-    els.backfillSub.textContent = `已检查 ${checked} / ${targets.length} · 已补齐 ${added} 句`;
-    if (i + 2 < targets.length) {
-      await new Promise(resolve => setTimeout(resolve, 200));
+      checked += 1;
+      writeContextCache(state.contextCache);
+      persistState();
+      els.backfillSub.textContent = `已检查 ${checked} / ${targets.length} · 已补齐 ${added} 句`;
+      if (idx < targets.length && !state.backfillPaused) {
+        await new Promise(resolve => setTimeout(resolve, useAi ? 400 : 200));
+      }
+    } else {
+      const chunk = targets.slice(idx, idx + 2);
+      idx += chunk.length;
+      const results = await Promise.all(chunk.map(r => fetchDictionaryContext(r.word, { cache: state.contextCache })));
+      results.forEach((info, cIdx) => {
+        const rec = chunk[cIdx];
+        if (info.example && rec.context_source !== 'user' && !String(rec.context_sentence || '').trim()) {
+          applyResolvedExampleToRecord(rec, {
+            example: info.example,
+            context_source: 'dictionary',
+            phonetic: info.phonetic || '',
+          }, { queue: !FIXTURE_MODE });
+          added += 1;
+        }
+      });
+      checked += chunk.length;
+      writeContextCache(state.contextCache);
+      persistState();
+      els.backfillSub.textContent = `已检查 ${checked} / ${targets.length} · 已补齐 ${added} 句`;
+      if (idx < targets.length && !state.backfillPaused) {
+        await new Promise(resolve => setTimeout(resolve, 200));
+      }
     }
   }
 
-  writeContextCache(state.contextCache);
-  persistState();
   state.isBackfilling = false;
+  state.backfillPaused = false;
   renderLibrary();
   renderMe();
-  setBanner(`批量补齐完成：新增 ${added} 句真实例句。`, 'warn');
+  setBanner(
+    stoppedForPause
+      ? `已暂停补齐：本轮检查 ${checked} 词、新增 ${added} 句，下次点击可断点续跑。`
+      : `批量补齐完成：新增 ${added} 句例句${fellBackNote}。`,
+    'warn',
+  );
   render();
 }
 
@@ -1012,6 +1174,7 @@ function openEditorSheet(wordId) {
   els.sheetMeaningInput.value = rec.short_meaning || '';
   els.sheetSentenceInput.value = rec.context_sentence || '';
   els.sheetSentenceInput.dataset.source = rec.context_source || 'placeholder';
+  els.sheetSentenceInput.dataset.autoExample = '';
   els.sheetCollocationsInput.value = Array.isArray(rec.collocations) ? rec.collocations.join('\n') : '';
   els.sheetSourceInput.value = rec.source_ref || '';
   els.sheetNoteInput.value = rec.note || '';
@@ -1035,16 +1198,18 @@ function saveEditorSheet() {
 
   const sentence = els.sheetSentenceInput.value.trim();
   const prevSentence = rec.context_sentence || '';
+  const dsSource = els.sheetSentenceInput.dataset.source;
+  const autoExample = els.sheetSentenceInput.dataset.autoExample || '';
   const actionId = createActionId('edt');
 
   rec.short_meaning = els.sheetMeaningInput.value.trim();
   rec.context_sentence = sentence;
   if (!sentence) {
     rec.context_source = 'placeholder';
-  } else if (sentence !== prevSentence && els.sheetSentenceInput.dataset.source !== 'dictionary') {
+  } else if ((dsSource === 'ai' || dsSource === 'dictionary') && sentence === autoExample) {
+    rec.context_source = dsSource;
+  } else if (sentence !== prevSentence) {
     rec.context_source = 'user';
-  } else if (els.sheetSentenceInput.dataset.source === 'dictionary') {
-    rec.context_source = 'dictionary';
   }
   rec.collocations = els.sheetCollocationsInput.value.split('\n').map(s => s.trim()).filter(Boolean).slice(0, 6);
   rec.source_ref = els.sheetSourceInput.value.trim();
@@ -1063,16 +1228,34 @@ function saveEditorSheet() {
 async function fetchExampleForSheet() {
   const rec = state.records.find(r => r.id === state.editingWordId);
   if (!rec) return;
+  if (rec.context_source === 'user' && els.sheetSentenceInput.value.trim()) {
+    setInlineFeedback(els.sheetFeedback, '已有阅读原句，为避免覆盖请先清空后再获取例句。', 'warn');
+    return;
+  }
   els.sheetFetchExampleBtn.disabled = true;
-  const info = await fetchDictionaryContext(rec.word, { cache: state.contextCache });
+  const info = await resolveBestExample(rec.word, {
+    id: rec.id,
+    apiUrl: API_URL,
+    aiEnabled: !FIXTURE_MODE && state.backendV2Ready && state.backendAiEnabled && state.isOnline,
+    meaning: els.sheetMeaningInput.value.trim() || rec.short_meaning,
+    pos: rec.pos,
+    save: false,
+    force: true,
+    cache: state.contextCache,
+  });
   writeContextCache(state.contextCache);
   els.sheetFetchExampleBtn.disabled = false;
+  if (info.aiQuotaRemaining !== null) state.aiQuotaRemaining = info.aiQuotaRemaining;
   if (info.example) {
     els.sheetSentenceInput.value = info.example;
-    els.sheetSentenceInput.dataset.source = 'dictionary';
-    setInlineFeedback(els.sheetFeedback, `已填入真实词典例句（${info.provider}），记得保存。`, 'ok');
+    els.sheetSentenceInput.dataset.source = info.context_source;
+    els.sheetSentenceInput.dataset.autoExample = info.example;
+    const msg = info.context_source === 'dictionary' && info.provider
+      ? `已填入词典例句（${info.provider}），记得保存。`
+      : '已填入例句，记得保存。';
+    setInlineFeedback(els.sheetFeedback, msg, 'ok');
   } else {
-    setInlineFeedback(els.sheetFeedback, '词典暂无该词例句，请手动粘贴阅读原句。', 'warn');
+    setInlineFeedback(els.sheetFeedback, '暂无可用例句，请手动粘贴阅读原句。', 'warn');
   }
 }
 
@@ -1421,9 +1604,15 @@ function renderReviewCard() {
   els.reviewProgressBar.setAttribute('aria-valuenow', String(currentNum));
 
   if (hasSentence) {
-    els.contextBadge.hidden = false;
-    els.contextBadge.textContent = rec.context_source === 'user' ? '原句' : '词典例句';
-    els.contextBadge.className = `ctx-badge ${rec.context_source || 'dictionary'}`;
+    const badgeLabel = formatContextSourceBadge(rec.context_source);
+    if (badgeLabel) {
+      els.contextBadge.hidden = false;
+      els.contextBadge.textContent = badgeLabel;
+      els.contextBadge.className = `ctx-badge ${rec.context_source || 'dictionary'}`;
+    } else {
+      els.contextBadge.hidden = true;
+      els.contextBadge.textContent = '';
+    }
     els.quickAddContextBtn.hidden = true;
   } else {
     els.contextBadge.hidden = true;
