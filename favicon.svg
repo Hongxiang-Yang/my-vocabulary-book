@@ -1,6 +1,38 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128">
-  <rect width="128" height="128" rx="28" fill="#f5f5f7"/>
-  <path d="M32 42c0-11 9-20 20-20h24c11 0 20 9 20 20v19c0 11-9 20-20 20H61l-22 21c-3 3-7 1-7-3V81c-8-2-14-10-14-19V42Z" fill="#1d1d1f"/>
-  <path d="M45 70 60 34h9l15 36h-9l-3-8H57l-3 8h-9Zm15-16h10l-5-13-5 13Z" fill="#fff"/>
-  <path d="M74 82h20c8 0 14-6 14-14V45c0-3 4-4 6-2 4 4 6 10 6 16v18c0 11-9 20-20 20H87l-15 14c-3 3-7 1-7-3V96c0-8 1-14 9-14Z" fill="#007aff"/>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024">
+  <!-- Full-bleed pure black background -->
+  <rect width="1024" height="1024" fill="#000000"/>
+
+  <!-- Optically centered open book + speech bubble mark -->
+  <g transform="translate(-14, 18)">
+    <!-- Outer cover U-frame (pure white, left edge matches page cleanly) -->
+    <path d="M180 414c0-20 16-36 36-36h22v354c112 0 198 16 274 58 76-42 162-58 274-58V480h22c20 0 36 16 36 36v230c0 28-22 50-50 50H230c-28 0-50-22-50-50V414Z" fill="#ffffff"/>
+
+    <!-- Pure black inner gutter carving cover rim cleanly -->
+    <path d="M214 404c0-18 14-32 32-32h18c134 0 218 24 248 78 30-54 114-78 248-78h18c18 0 32 14 32 32v318c0 16-13 28-29 28H726c-96 0-165 18-214 54-49-36-118-54-214-54H243c-16 0-29-12-29-28V404Z" fill="#000000"/>
+
+    <!-- Left open book page (pure white) -->
+    <path d="M242 394c122 0 202 22 256 76v280c-54-42-136-62-256-62V394Z" fill="#ffffff"/>
+
+    <!-- Right open book page (pure white) -->
+    <path d="M782 500v188c-120 0-202 20-256 62V556c26-38 100-56 256-56Z" fill="#ffffff"/>
+
+    <!-- Crisp pure black page lines with balanced breathing room -->
+    <g fill="none" stroke="#000000" stroke-width="22" stroke-linecap="round">
+      <path d="M294 468c58 2 110 12 152 34"/>
+      <path d="M294 530c58 2 110 12 152 34"/>
+      <path d="M294 592c58 2 110 12 152 34"/>
+      <path d="M294 654c58 2 110 12 152 34"/>
+      <path d="M580 582c40-18 92-26 148-28"/>
+      <path d="M580 638c40-18 92-26 148-28"/>
+      <path d="M580 694c40-18 92-26 148-28"/>
+    </g>
+
+    <!-- Pure white speech bubble emerging from the spine (pure black stroke creates crisp separation) -->
+    <path d="M500 348c0-90 74-158 172-158h68c98 0 172 68 172 158 0 90-74 158-172 158H620c-52 0-84 18-120 66V348Z" fill="#ffffff" stroke="#000000" stroke-width="34" stroke-linejoin="round"/>
+
+    <!-- Three pure black dots inside the pure white speech bubble -->
+    <circle cx="610" cy="348" r="28" fill="#000000"/>
+    <circle cx="706" cy="348" r="28" fill="#000000"/>
+    <circle cx="802" cy="348" r="28" fill="#000000"/>
+  </g>
 </svg>
