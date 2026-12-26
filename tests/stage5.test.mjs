@@ -486,10 +486,10 @@ test('frontend single-word resolveBestExample routes to fallback tier and fetchA
   assert.ok(!/AI\s*例句|AI\s*生成|Helium/i.test(html));
 
   const sw = readFileSync(resolve(ROOT, 'sw.js'), 'utf8');
-  assert.ok(sw.includes("SHELL_CACHE = 'hv-shell-v7'"));
+  assert.ok(sw.includes("SHELL_CACHE = 'hv-shell-v8'"));
 
   const appJs = readFileSync(resolve(ROOT, 'src/app.js'), 'utf8');
-  assert.ok(appJs.includes('hv-shell-v7'));
+  assert.ok(appJs.includes('hv-shell-v8'));
   assert.ok(appJs.includes('AI_BULK_BATCH_SIZE = 35'));
   assert.ok(appJs.includes('fetchAiExampleBatch'));
 });

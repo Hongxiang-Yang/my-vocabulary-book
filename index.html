@@ -449,6 +449,21 @@
       </div>
     </div>
 
+    <!-- Inline Example Word Lookup Popover (dictionary-only, 0 AI quota) -->
+    <div id="wordPopover" class="word-popover" role="dialog" aria-label="例句查词" hidden>
+      <div class="word-pop-head">
+        <div class="word-pop-title">
+          <strong id="popWord">—</strong>
+          <span id="popPhonetic" class="word-pop-phonetic"></span>
+        </div>
+        <button id="popCloseBtn" class="pop-close-btn" type="button" aria-label="关闭查词">✕</button>
+      </div>
+      <p id="popMeaning" class="word-pop-meaning">查词中…</p>
+      <div class="word-pop-actions">
+        <button id="popAddBtn" class="small-primary pop-add-btn" type="button" disabled>+ 加入词库</button>
+      </div>
+    </div>
+
     <!-- Bottom 4-Tab Navigation -->
     <nav id="bottomNav" class="bottom-nav" aria-label="主导航" hidden>
       <button class="nav-tab active" type="button" data-tab="today" aria-current="page">

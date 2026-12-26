@@ -1127,10 +1127,34 @@ function invokeGeminiGenerateContent_(apiKey, model, promptText, isBatch) {
   return { ok: true, status: code, textPart: textPart };
 }
 
+var PERSONAL_SCENE_BUCKETS = [
+  'general natural everyday life (non-academic, non-VR)',
+  'Glasgow daily life (High Street flat, rainy/overcast weather, local errands)',
+  'academic writing or revising paper drafts',
+  'CHI paper submission, peer review comments, or revision',
+  'train or coach travel across Scotland or the UK',
+  'general vivid memorable sentence (no location or research anchor needed)',
+  'Wenzhou hometown or returning home for Chinese New Year',
+  'supervisor meeting or PhD feedback discussion',
+  'Christmas trip to London',
+  'lab avatar study or participant session',
+  '11-month VRChat autoethnographic diary study (233 entries)',
+  'general everyday reading, media, or conversation (non-VR)',
+];
+
+var PERSONAL_PROFILE_LINES = [
+  'Reader profile (soft anchors — use ONLY when a word fits naturally):',
+  '- 3rd-year Computing Science PhD student at the University of Glasgow.',
+  '- Research: social VR and avatar identity, an 11-month VRChat autoethnographic diary study (233 entries), lab avatar studies, CHI submission/peer-review revisions, academic writing/editing drafts, supervisor meetings.',
+  '- Life & travel: Glasgow daily life (living near High Street, rain/overcast weather, train and coach travel), Wenzhou hometown and returning home for Chinese New Year, Christmas trip to London.',
+];
+
 function callGeminiBatch_(apiKey, model, items) {
+  var seedOffset = Math.floor(Date.now() / 1000) % PERSONAL_SCENE_BUCKETS.length;
   var compactInput = [];
   for (var i = 0; i < items.length; i++) {
-    var entry = { idx: i, word: items[i].word };
+    var sceneHint = PERSONAL_SCENE_BUCKETS[(seedOffset + i) % PERSONAL_SCENE_BUCKETS.length];
+    var entry = { idx: i, word: items[i].word, sceneHint: sceneHint };
     if (items[i].pos) entry.pos = items[i].pos;
     if (items[i].meaning) entry.meaning = items[i].meaning;
     compactInput.push(entry);
@@ -1138,8 +1162,13 @@ function callGeminiBatch_(apiKey, model, items) {
 
   var promptLines = [
     'You are writing natural English example sentences for a personal vocabulary notebook.',
-    'Reader profile: a PhD researcher at the University of Glasgow working on social VR, avatar identity, human-computer interaction, and academic reading/writing.',
-    'Goal: for EACH item in the JSON list below, craft ONE vivid, idiomatic, memorable sentence (12-26 words) that fits either academic writing/social VR research OR everyday doctoral life in Glasgow/UK.',
+  ].concat(PERSONAL_PROFILE_LINES).concat([
+    'Goal: for EACH item in the JSON list below, craft ONE vivid, idiomatic, memorable sentence (12-26 words).',
+    'Personalization & diversity rules (CRITICAL):',
+    '- Treat `sceneHint` as soft variety inspiration to rotate scenes across the batch.',
+    '- If the target word fits `sceneHint` effortlessly and idiomatically, weave it in naturally.',
+    '- If connecting the word to `sceneHint` or any profile anchor feels forced, awkward, or strained, IGNORE the anchor and write a crisp, natural, memorable general sentence instead.',
+    '- Strictly avoid monotony: NEVER make every sentence about social VR or VRChat. Keep VR/avatar topics to at most ~20% of the batch, and never use the same specific scene twice in a row.',
     'Strict alignment rules:',
     '- Return JSON only: {"items": [{"idx": 0, "word": "...", "sentence": "..."}, ...]} with no markdown or commentary.',
     '- Echo the exact `idx` integer and exact `word` string for every input item (1-to-1, do not skip, reorder idx, or merge items).',
@@ -1147,7 +1176,7 @@ function callGeminiBatch_(apiKey, model, items) {
     '- Sound natural and specific, never generic filler or textbook clichés.',
     'Input items (JSON):',
     JSON.stringify(compactInput),
-  ];
+  ]);
 
   var raw = invokeGeminiGenerateContent_(apiKey, model, promptLines.join('\n'), true);
   if (!raw.ok) return raw;
@@ -1173,15 +1202,19 @@ function callGeminiBatch_(apiKey, model, items) {
 }
 
 function callGeminiForExample_(apiKey, model, word, meaning, pos) {
+  var pickIdx = Math.floor(Math.random() * PERSONAL_SCENE_BUCKETS.length);
+  var sceneHint = PERSONAL_SCENE_BUCKETS[pickIdx];
   var promptLines = [
     'You are writing ONE natural English example sentence for a personal vocabulary notebook.',
-    'Reader profile: a PhD researcher at the University of Glasgow working on social VR, avatar identity, human-computer interaction, and academic reading/writing.',
-    'Goal: craft a vivid, idiomatic, memorable sentence (12-26 words) that fits either academic writing/social VR research OR everyday doctoral life in Glasgow/UK.',
+  ].concat(PERSONAL_PROFILE_LINES).concat([
+    'Goal: craft a vivid, idiomatic, memorable sentence (12-26 words).',
+    'Optional scene inspiration (ignore if unnatural): ' + sceneHint,
     'Target word/phrase: "' + word + '"',
-  ];
+  ]);
   if (pos) promptLines.push('Part of speech: ' + pos);
   if (meaning) promptLines.push('Intended meaning (Chinese gloss): ' + meaning);
   promptLines.push('Rules:');
+  promptLines.push('- Connect to a profile anchor or the scene inspiration ONLY when it fits effortlessly; never force social VR or Glasgow references — write a crisp, memorable general sentence instead if that sounds better.');
   promptLines.push('- Must use the exact target word (or a natural inflection) accurately with the intended meaning.');
   promptLines.push('- Sound natural and specific, never generic filler or textbook clichés.');
   promptLines.push('- Return JSON only: {"sentence": "..."} with no extra commentary or markdown.');

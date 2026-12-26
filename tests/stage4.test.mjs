@@ -10,7 +10,7 @@ import { extractMetaFromRecord } from '../src/schema.js';
 
 const ROOT = resolve(new URL('..', import.meta.url).pathname);
 
-test('B&W logo palette, restored blue UI theme, 单词书 name, hv-shell-v7, and no flipBtn', () => {
+test('B&W logo palette, restored blue UI theme, 单词书 name, hv-shell-v8, and no flipBtn', () => {
   const manifest = JSON.parse(readFileSync(resolve(ROOT, 'manifest.webmanifest'), 'utf8'));
   assert.equal(manifest.background_color, '#000000');
   assert.equal(manifest.theme_color, '#000000');
@@ -28,7 +28,7 @@ test('B&W logo palette, restored blue UI theme, 单词书 name, hv-shell-v7, and
   assert.ok(css.includes('--accent: #4c9aff;'));
 
   const sw = readFileSync(resolve(ROOT, 'sw.js'), 'utf8');
-  assert.ok(sw.includes('hv-shell-v7'));
+  assert.ok(sw.includes('hv-shell-v8'));
   assert.ok(sw.includes('en.wiktionary.org'));
   assert.ok(sw.includes('api.tatoeba.org'));
 
