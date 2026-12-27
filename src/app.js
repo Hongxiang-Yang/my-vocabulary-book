@@ -245,11 +245,11 @@ const els = {
   popAddBtn: $('popAddBtn'),
 };
 
-const wordGestures = bindSentenceWordLookup(els.flashcard, (wordEl, longPress) => {
+const wordGestures = bindSentenceWordLookup(els.flashcard, wordEl => {
   if (state.view !== 'review' || state.isGradingTransition) return;
   const rec = currentWordRecord();
   if (!rec?.context_sentence) return;
-  if (longPress) resetSwipe();
+  resetSwipe();
   void openWordPopover(wordEl.dataset.word, wordEl, rec.context_sentence, rec.source_ref || '');
 });
 
@@ -507,7 +507,7 @@ function registerServiceWorker() {
   if (location.protocol !== 'https:' && !isLocal) { state.pwaStatus = '需 HTTPS 才可启用离线缓存'; return; }
   navigator.serviceWorker.register('./sw.js', { scope: './' })
     .then(reg => {
-      state.pwaStatus = reg.active ? '离线缓存已就绪（hv-shell-v10）' : '离线缓存安装中…';
+      state.pwaStatus = reg.active ? '离线缓存已就绪（hv-shell-v11）' : '离线缓存安装中…';
       if (reg.waiting) state.pwaStatus = '检测到新版本，刷新页面生效';
       renderMe();
     })

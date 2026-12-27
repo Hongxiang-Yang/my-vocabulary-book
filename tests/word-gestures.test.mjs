@@ -16,9 +16,9 @@ function setup(hover = true) {
   const card = { addEventListener, ownerDocument: { addEventListener, defaultView: win } };
   const word = { isConnected: true, closest: selector => selector === '.ctx-word' ? word : null };
   const calls = [];
-  const gestures = bindSentenceWordLookup(card, (el, held) => {
+  const gestures = bindSentenceWordLookup(card, el => {
     assert.equal(el, word);
-    calls.push(held ? 'hold' : 'mouse');
+    calls.push('hold');
   });
   function fire(type, props = {}) {
     let stopped = false;
@@ -86,33 +86,56 @@ test('horizontal swipes, scroll, cancellation and leaving review cancel pending 
   }
 });
 
-test('only a hovering mouse opens a delayed preview and touch cancels an outstanding preview', () => {
-  const mouse = { pointerType: 'mouse' };
-  const { calls, fire, tick } = setup();
-  fire('pointerover', mouse);
-  tick(300);
-  fire('pointerout', mouse);
-  tick(200);
-  fire('pointerover', mouse);
-  fire('pointerdown');
-  fire('pointerup');
-  tick(500);
+const mouse = { pointerType: 'mouse', button: 0, buttons: 1 };
+
+test('hover alone and a short click followed by hovering never open a lookup', () => {
+  const { calls, fire, tick, gestures } = setup();
+  fire('pointerover', { ...mouse, buttons: 0 });
+  tick(5000);
   assert.deepEqual(calls, []);
-  fire('pointerover', mouse);
-  tick(449);
+  fire('pointerdown', mouse);
+  tick(999);
+  fire('pointerup', { ...mouse, buttons: 0 });
+  assert.equal(fire('click', mouse), false);
+  tick(5000);
   assert.deepEqual(calls, []);
-  tick(1);
-  assert.deepEqual(calls, ['mouse']);
+  assert.equal(gestures.suppressNextFlip(), false);
 });
 
-test('desktop mouse click opens immediately without a duplicate preview or flip', () => {
-  const mouse = { pointerType: 'mouse' };
-  const { calls, fire, tick } = setup();
-  fire('pointerover', mouse);
+test('left mouse hold on the same word opens once after one second without flipping', () => {
+  const { calls, fire, tick, gestures } = setup();
   fire('pointerdown', mouse);
-  fire('pointerup', mouse);
-  assert.equal(fire('click', mouse), true);
-  assert.deepEqual(calls, ['mouse']);
-  tick(600);
-  assert.deepEqual(calls, ['mouse']);
+  fire('pointermove', { ...mouse, clientX: 2 });
+  tick(999);
+  assert.deepEqual(calls, []);
+  tick(1);
+  assert.deepEqual(calls, ['hold']);
+  tick(2000);
+  fire('pointerup', { ...mouse, buttons: 0 });
+  fire('click', mouse);
+  assert.equal(gestures.suppressNextFlip(), true);
+  assert.deepEqual(calls, ['hold']);
+});
+
+test('leaving the word, dragging, losing the button or focus cancels mouse lookup', () => {
+  for (const event of ['pointerout', 'drag', 'release', 'pointercancel', 'blur']) {
+    const { calls, fire, tick } = setup();
+    fire('pointerdown', mouse);
+    tick(800);
+    if (event === 'drag') fire('pointermove', { ...mouse, clientX: 90 });
+    else if (event === 'release') fire('pointermove', { ...mouse, buttons: 0 });
+    else fire(event, mouse);
+    fire('pointerover', mouse);
+    tick(1500);
+    assert.deepEqual(calls, []);
+  }
+});
+
+test('secondary mouse buttons do not start lookup', () => {
+  const { calls, fire, tick } = setup();
+  for (const button of [1, 2]) {
+    fire('pointerdown', { ...mouse, button });
+    tick(2000);
+  }
+  assert.deepEqual(calls, []);
 });
