@@ -21,6 +21,7 @@ import {
   ratingFromSwipe,
 } from './srs.js';
 import { tokenizeContextSentence, lemmatizeWord } from './parser.js';
+import { createReviewSound } from './sound.js';
 import { migrateRecords } from './migrate.js';
 import {
   enqueuePendingAction,
@@ -100,7 +101,6 @@ const state = {
   isOnline: navigator.onLine,
   isSyncing: false,
   pwaStatus: '未启用',
-  activeAudio: null,
   bannerMessage: '',
   bannerTone: 'warn',
 };
@@ -245,6 +245,17 @@ const els = {
   popAddBtn: $('popAddBtn'),
 };
 
+const reviewSound = createReviewSound({
+  enabled: state.soundEnabled,
+  getAudioUrl(word) {
+    const cached = state.contextCache[word.trim().toLowerCase()];
+    if (cached?.audioUrl || !state.isOnline) return cached?.audioUrl || '';
+    return fetchDictionaryContext(word, {
+      cache: state.contextCache, pronunciationOnly: true, timeoutMs: 1800,
+    }).then(result => result.audioUrl);
+  },
+});
+
 applyTheme(state.theme);
 els.themeSelect.value = state.theme;
 els.dailyLimitSelect.value = String(state.dailyLimit);
@@ -258,6 +269,13 @@ function bindEvents() {
   els.brandHome.addEventListener('click', e => { e.preventDefault(); switchTab('today'); });
   els.navTabs.forEach(btn => btn.addEventListener('click', () => switchTab(btn.dataset.tab)));
 
+  // Start Web Audio inside the gesture, before swipe animation or network work.
+  for (const event of ['pointerup', 'touchend', 'click', 'keydown']) {
+    document.addEventListener(event, e => {
+      if (state.view !== 'review' || e.target.closest?.('#cardSpeakBtn, #soundBtn, [data-rating]')) return;
+      reviewSound.unlock();
+    }, true);
+  }
   els.soundBtn.addEventListener('click', () => toggleSound(!state.soundEnabled));
   els.soundCheckbox.addEventListener('change', () => toggleSound(els.soundCheckbox.checked));
   els.themeSelect.addEventListener('change', () => {
@@ -369,7 +387,7 @@ function bindEvents() {
   els.cardSpeakBtn.addEventListener('click', e => {
     e.stopPropagation();
     const rec = currentWordRecord();
-    if (rec) void speakWord(rec.word);
+    if (rec) void reviewSound.speak(rec.word);
   });
 
   // Inline example-sentence word lookup popover
@@ -451,7 +469,7 @@ function bindSwipeGestures() {
     else resetSwipe();
   };
   card.addEventListener('pointerup', endHandler);
-  card.addEventListener('pointercancel', endHandler);
+  card.addEventListener('pointercancel', resetSwipe);
 }
 
 function animateSwipeOutAndGrade(rating) {
@@ -489,7 +507,7 @@ function registerServiceWorker() {
   if (location.protocol !== 'https:' && !isLocal) { state.pwaStatus = '需 HTTPS 才可启用离线缓存'; return; }
   navigator.serviceWorker.register('./sw.js', { scope: './' })
     .then(reg => {
-      state.pwaStatus = reg.active ? '离线缓存已就绪（hv-shell-v8）' : '离线缓存安装中…';
+      state.pwaStatus = reg.active ? '离线缓存已就绪（hv-shell-v9）' : '离线缓存安装中…';
       if (reg.waiting) state.pwaStatus = '检测到新版本，刷新页面生效';
       renderMe();
     })
@@ -1531,7 +1549,6 @@ function queueMutation(actionId, action, rec) {
 }
 
 function switchTab(tab) {
-  stopAudio();
   resetSwipe();
   closeWordPopover();
   state.tab = tab;
@@ -1548,6 +1565,7 @@ function startSession() {
   state.tab = 'today';
   state.isFlipped = false;
   state.isEditingContext = false;
+  reviewSound.unlock();
   state.view = 'review';
   resetSwipe();
   render();
@@ -1576,7 +1594,8 @@ function openInlineEditor(flipFirst) {
 
 function gradeCurrent(rating) {
   const rec = currentWordRecord();
-  if (!rec || !state.isFlipped) return;
+  if (state.view !== 'review' || !rec || !state.isFlipped || state.isGradingTransition) return;
+  reviewSound.grade(rating);
   closeWordPopover();
   const now = new Date();
   const next = computeNextSrs(rec, rating, now, { timeZone: STUDY_TIMEZONE, rolloverHour: STUDY_ROLLOVER_HOUR });
@@ -1726,6 +1745,7 @@ function availableBacklogCount() {
 
 function render() {
   const inReview = state.view === 'review';
+  if (!inReview) reviewSound.leave();
   document.body.classList.toggle('in-review', inReview);
 
   els.viewLoading.hidden = state.view !== 'loading';
@@ -1833,6 +1853,7 @@ function renderReviewCard() {
 
   if (!state.isFlipped) {
     els.frontWord.textContent = rec.word;
+    void reviewSound.show(rec);
     if (hasSentence) {
       els.frontContextWrap.hidden = false;
       renderHighlightedText(els.frontContext, rec.context_sentence, rec.word);
@@ -2209,44 +2230,11 @@ function closeWordPopover() {
   if (els.wordPopover) els.wordPopover.hidden = true;
 }
 
-async function speakWord(word) {
-  if (!state.soundEnabled || !word) return;
-  stopAudio();
-  const key = word.toLowerCase();
-  const cached = state.contextCache[key];
-  let audioUrl = cached?.audioUrl || '';
-  if (!audioUrl && state.isOnline) {
-    const fetched = await fetchDictionaryContext(word, { cache: state.contextCache });
-    audioUrl = fetched.audioUrl || '';
-    writeContextCache(state.contextCache);
-  }
-  if (audioUrl) {
-    try {
-      const audio = new Audio(audioUrl);
-      state.activeAudio = audio;
-      await audio.play();
-      return;
-    } catch { /* fallback */ }
-  }
-  if ('speechSynthesis' in window) {
-    window.speechSynthesis.cancel();
-    const utt = new SpeechSynthesisUtterance(word);
-    utt.lang = 'en-US';
-    utt.rate = 0.94;
-    window.speechSynthesis.speak(utt);
-  }
-}
-
-function stopAudio() {
-  if (state.activeAudio) { state.activeAudio.pause(); state.activeAudio = null; }
-  if ('speechSynthesis' in window) window.speechSynthesis.cancel();
-}
-
 function toggleSound(enabled) {
   state.soundEnabled = Boolean(enabled);
-  localStorage.setItem(KEYS.SOUND, String(state.soundEnabled));
+  reviewSound.setEnabled(state.soundEnabled);
   updateSoundUI();
-  if (!state.soundEnabled) stopAudio();
+  try { localStorage.setItem(KEYS.SOUND, String(state.soundEnabled)); } catch { /* Session only. */ }
 }
 
 function updateSoundUI() {

@@ -140,6 +140,10 @@ export async function fetchDictionaryContext(word, options = {}) {
     }
   }
 
+  // Pronunciation never needs the slower example providers. A partial
+  // result must not replace a complete entry in the example cache.
+  if (options.pronunciationOnly) return { audioUrl };
+
   // Source 2: Wiktionary REST API (CORS *)
   if (!example && isSingleLookupWord(clean)) {
     try {
