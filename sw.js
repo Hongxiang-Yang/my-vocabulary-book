@@ -1,4 +1,4 @@
-const SHELL_CACHE = 'hv-shell-v9';
+const SHELL_CACHE = 'hv-shell-v10';
 const DICT_CACHE = 'hv-dict-v2';
 
 const APP_SHELL_ASSETS = [
@@ -14,6 +14,7 @@ const APP_SHELL_ASSETS = [
   './icons/favicon-32.png',
   './src/app.js',
   './src/sound.js',
+  './src/word-gestures.js',
   './src/schema.js',
   './src/srs.js',
   './src/parser.js',
