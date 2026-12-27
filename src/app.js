@@ -21,6 +21,7 @@ import {
   ratingFromSwipe,
 } from './srs.js';
 import { tokenizeContextSentence, lemmatizeWord } from './parser.js';
+import { bindSentenceWordLookup } from './word-gestures.js';
 import { createReviewSound } from './sound.js';
 import { migrateRecords } from './migrate.js';
 import {
@@ -81,7 +82,6 @@ const state = {
   isFlipped: false,
   isEditingContext: false,
   isGradingTransition: false,
-  suppressNextFlip: false,
   popoverSeq: 0,
   popoverWord: '',
   popoverSentence: '',
@@ -245,6 +245,14 @@ const els = {
   popAddBtn: $('popAddBtn'),
 };
 
+const wordGestures = bindSentenceWordLookup(els.flashcard, (wordEl, longPress) => {
+  if (state.view !== 'review' || state.isGradingTransition) return;
+  const rec = currentWordRecord();
+  if (!rec?.context_sentence) return;
+  if (longPress) resetSwipe();
+  void openWordPopover(wordEl.dataset.word, wordEl, rec.context_sentence, rec.source_ref || '');
+});
+
 const reviewSound = createReviewSound({
   enabled: state.soundEnabled,
   getAudioUrl(word) {
@@ -354,14 +362,8 @@ function bindEvents() {
   els.sheetDeleteBtn.addEventListener('click', () => handleSheetDelete());
 
   // Review Card
-  els.cardFront.addEventListener('click', e => {
-    if (state.suppressNextFlip) {
-      state.suppressNextFlip = false;
-      return;
-    }
-    if (e.target.closest('.ctx-word') && window.matchMedia?.('(hover: hover) and (pointer: fine)').matches) {
-      return;
-    }
+  els.cardFront.addEventListener('click', () => {
+    if (wordGestures.suppressNextFlip()) return;
     flipCard();
   });
   els.cardFront.addEventListener('keydown', e => {
@@ -393,8 +395,6 @@ function bindEvents() {
   // Inline example-sentence word lookup popover
   els.popCloseBtn.addEventListener('click', () => closeWordPopover());
   els.popAddBtn.addEventListener('click', () => addWordFromPopover());
-  bindSentenceWordLookup(els.frontContext);
-  bindSentenceWordLookup(els.backContextText);
   document.addEventListener('pointerdown', e => {
     if (els.wordPopover.hidden) return;
     if (e.target.closest('#wordPopover') || e.target.closest('.ctx-word')) return;
@@ -507,7 +507,7 @@ function registerServiceWorker() {
   if (location.protocol !== 'https:' && !isLocal) { state.pwaStatus = '需 HTTPS 才可启用离线缓存'; return; }
   navigator.serviceWorker.register('./sw.js', { scope: './' })
     .then(reg => {
-      state.pwaStatus = reg.active ? '离线缓存已就绪（hv-shell-v9）' : '离线缓存安装中…';
+      state.pwaStatus = reg.active ? '离线缓存已就绪（hv-shell-v10）' : '离线缓存安装中…';
       if (reg.waiting) state.pwaStatus = '检测到新版本，刷新页面生效';
       renderMe();
     })
@@ -1993,112 +1993,6 @@ function renderHighlightedText(el, sentence, targetWord) {
   }
 }
 
-const wordHoldState = {
-  timer: 0,
-  hoverTimer: 0,
-  pointerId: null,
-  startX: 0,
-  startY: 0,
-  hoverWordEl: null,
-};
-
-function cancelWordHold() {
-  if (wordHoldState.timer) {
-    clearTimeout(wordHoldState.timer);
-    wordHoldState.timer = 0;
-  }
-  wordHoldState.pointerId = null;
-}
-
-function cancelWordHover() {
-  if (wordHoldState.hoverTimer) {
-    clearTimeout(wordHoldState.hoverTimer);
-    wordHoldState.hoverTimer = 0;
-  }
-  wordHoldState.hoverWordEl = null;
-}
-
-function bindSentenceWordLookup(container) {
-  if (!container) return;
-
-  container.addEventListener('pointerdown', e => {
-    const wordEl = e.target.closest('.ctx-word');
-    if (!wordEl) return;
-    if (e.pointerType === 'mouse') return;
-
-    cancelWordHold();
-    wordHoldState.pointerId = e.pointerId;
-    wordHoldState.startX = e.clientX;
-    wordHoldState.startY = e.clientY;
-
-    wordHoldState.timer = window.setTimeout(() => {
-      wordHoldState.timer = 0;
-      state.suppressNextFlip = true;
-      window.setTimeout(() => { state.suppressNextFlip = false; }, 400);
-      // Abort any pending swipe-to-grade so releasing finger won't grade the card.
-      resetSwipe();
-      const rec = currentWordRecord();
-      if (rec?.context_sentence) {
-        void openWordPopover(wordEl.dataset.word, wordEl, rec.context_sentence, rec.source_ref || '');
-      }
-    }, 450);
-  });
-
-  container.addEventListener('pointermove', e => {
-    if (!wordHoldState.timer || e.pointerId !== wordHoldState.pointerId) return;
-    if (Math.hypot(e.clientX - wordHoldState.startX, e.clientY - wordHoldState.startY) > 10) {
-      cancelWordHold();
-    }
-  });
-
-  const endHold = e => {
-    if (wordHoldState.pointerId === e.pointerId) cancelWordHold();
-  };
-  container.addEventListener('pointerup', endHold);
-  container.addEventListener('pointercancel', endHold);
-
-  container.addEventListener('contextmenu', e => {
-    if (e.target.closest('.ctx-word')) e.preventDefault();
-  });
-
-  // Desktop: direct click opens immediately (without flipping front card).
-  container.addEventListener('click', e => {
-    const wordEl = e.target.closest('.ctx-word');
-    if (!wordEl) return;
-    if (!window.matchMedia?.('(hover: hover) and (pointer: fine)').matches) return;
-    e.stopPropagation();
-    cancelWordHover();
-    const rec = currentWordRecord();
-    if (rec?.context_sentence) {
-      void openWordPopover(wordEl.dataset.word, wordEl, rec.context_sentence, rec.source_ref || '');
-    }
-  });
-
-  // Desktop: gentle hover-after-delay preview.
-  container.addEventListener('mouseover', e => {
-    if (!window.matchMedia?.('(hover: hover) and (pointer: fine)').matches) return;
-    const wordEl = e.target.closest('.ctx-word');
-    if (!wordEl || wordEl === wordHoldState.hoverWordEl) return;
-    cancelWordHover();
-    wordHoldState.hoverWordEl = wordEl;
-    wordHoldState.hoverTimer = window.setTimeout(() => {
-      wordHoldState.hoverTimer = 0;
-      const rec = currentWordRecord();
-      if (rec?.context_sentence && wordEl.isConnected) {
-        void openWordPopover(wordEl.dataset.word, wordEl, rec.context_sentence, rec.source_ref || '');
-      }
-    }, 450);
-  });
-
-  container.addEventListener('mouseout', e => {
-    const wordEl = e.target.closest('.ctx-word');
-    if (!wordEl) return;
-    if (!e.relatedTarget || !wordEl.contains(e.relatedTarget)) {
-      cancelWordHover();
-    }
-  });
-}
-
 async function openWordPopover(rawWord, anchorEl, sentence, sourceRef = '') {
   const word = String(rawWord || '').trim().toLowerCase();
   if (!word || !anchorEl) return;
@@ -2216,8 +2110,7 @@ function addWordFromPopover() {
 }
 
 function closeWordPopover() {
-  cancelWordHold();
-  cancelWordHover();
+  wordGestures.cancel();
   state.popoverSeq += 1;
   state.popoverWord = '';
   state.popoverSentence = '';
