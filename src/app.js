@@ -33,10 +33,10 @@ import {
   fetchAiExampleBatch,
   fetchDictionaryContext,
   formatContextSourceBadge,
-  highlightTargetInSentence,
   lookupWordDetails,
   readContextCache,
   resolveBestExample,
+  tokenizeSentenceForLookup,
   writeContextCache,
 } from './context.js';
 
@@ -80,6 +80,13 @@ const state = {
   isFlipped: false,
   isEditingContext: false,
   isGradingTransition: false,
+  suppressNextFlip: false,
+  popoverSeq: 0,
+  popoverWord: '',
+  popoverSentence: '',
+  popoverSourceRef: '',
+  popoverLookupMeta: null,
+  popoverAnchorEl: null,
   soundEnabled: readSound(),
   theme: localStorage.getItem(KEYS.THEME) || 'system',
   backendV2Ready: false,
@@ -229,6 +236,13 @@ const els = {
   fixtureResetRow: $('fixtureResetRow'),
   resetFixtureBtn: $('resetFixtureBtn'),
   meForecastLine: $('meForecastLine'),
+  // Word Popover
+  wordPopover: $('wordPopover'),
+  popWord: $('popWord'),
+  popPhonetic: $('popPhonetic'),
+  popCloseBtn: $('popCloseBtn'),
+  popMeaning: $('popMeaning'),
+  popAddBtn: $('popAddBtn'),
 };
 
 applyTheme(state.theme);
@@ -322,7 +336,16 @@ function bindEvents() {
   els.sheetDeleteBtn.addEventListener('click', () => handleSheetDelete());
 
   // Review Card
-  els.cardFront.addEventListener('click', () => flipCard());
+  els.cardFront.addEventListener('click', e => {
+    if (state.suppressNextFlip) {
+      state.suppressNextFlip = false;
+      return;
+    }
+    if (e.target.closest('.ctx-word') && window.matchMedia?.('(hover: hover) and (pointer: fine)').matches) {
+      return;
+    }
+    flipCard();
+  });
   els.cardFront.addEventListener('keydown', e => {
     if (e.key === ' ' || e.key === 'Enter') { e.preventDefault(); flipCard(); }
   });
@@ -349,9 +372,24 @@ function bindEvents() {
     if (rec) void speakWord(rec.word);
   });
 
+  // Inline example-sentence word lookup popover
+  els.popCloseBtn.addEventListener('click', () => closeWordPopover());
+  els.popAddBtn.addEventListener('click', () => addWordFromPopover());
+  bindSentenceWordLookup(els.frontContext);
+  bindSentenceWordLookup(els.backContextText);
+  document.addEventListener('pointerdown', e => {
+    if (els.wordPopover.hidden) return;
+    if (e.target.closest('#wordPopover') || e.target.closest('.ctx-word')) return;
+    closeWordPopover();
+  });
+
   bindSwipeGestures();
 
   document.addEventListener('keydown', e => {
+    if (e.key === 'Escape' && !els.wordPopover.hidden) {
+      closeWordPopover();
+      return;
+    }
     if (e.key === 'Escape' && !els.wordEditorBackdrop.hidden) {
       closeEditorSheet();
       return;
@@ -373,6 +411,7 @@ function bindSwipeGestures() {
   const threshold = 88;
   card.addEventListener('pointerdown', e => {
     if (state.view !== 'review' || !state.isFlipped || state.isEditingContext || state.isGradingTransition) return;
+    if (!els.wordPopover.hidden) return;
     if (e.target.closest('button, input, textarea, summary, pre')) return;
     swipeState.active = true;
     swipeState.pointerId = e.pointerId;
@@ -450,7 +489,7 @@ function registerServiceWorker() {
   if (location.protocol !== 'https:' && !isLocal) { state.pwaStatus = '需 HTTPS 才可启用离线缓存'; return; }
   navigator.serviceWorker.register('./sw.js', { scope: './' })
     .then(reg => {
-      state.pwaStatus = reg.active ? '离线缓存已就绪（hv-shell-v7）' : '离线缓存安装中…';
+      state.pwaStatus = reg.active ? '离线缓存已就绪（hv-shell-v8）' : '离线缓存安装中…';
       if (reg.waiting) state.pwaStatus = '检测到新版本，刷新页面生效';
       renderMe();
     })
@@ -1014,16 +1053,38 @@ function findByLemmaOrWord(word) {
   }) || null;
 }
 
+function canUseBackendAiNow() {
+  return Boolean(!FIXTURE_MODE && state.backendV2Ready && state.backendAiEnabled && state.isOnline);
+}
+
+function getBackfillTargets(preferAi = canUseBackendAiNow()) {
+  return state.records.filter(r => {
+    if (r.dataFlag === 'needs_check' || r.context_source === 'user') return false;
+    const hasCtx = Boolean(String(r.context_sentence || '').trim());
+    if (!hasCtx) return true;
+    return preferAi && r.context_source === 'dictionary';
+  });
+}
+
 /* ==================== STAGE 4: LIBRARY & EDITOR ==================== */
 function renderLibrary() {
   const missingRecords = state.records.filter(r => !String(r.context_sentence || '').trim());
+  const dictUpgradeRecords = canUseBackendAiNow()
+    ? state.records.filter(r => r.dataFlag !== 'needs_check' && r.context_source === 'dictionary' && String(r.context_sentence || '').trim())
+    : [];
   const withCtx = state.records.length - missingRecords.length;
   const pct = state.records.length ? Math.round((withCtx / state.records.length) * 100) : 0;
 
-  els.backfillCard.hidden = missingRecords.length === 0 && !state.isBackfilling;
+  els.backfillCard.hidden = missingRecords.length === 0 && dictUpgradeRecords.length === 0 && !state.isBackfilling;
   if (!state.isBackfilling) {
     els.backfillTitle.textContent = `语境覆盖率 ${pct}%（${withCtx} / ${state.records.length}）`;
-    els.backfillSub.textContent = `还有 ${missingRecords.length} 个词缺语境句，补齐时自动回退词典，支持暂停续跑`;
+    if (missingRecords.length > 0 && dictUpgradeRecords.length > 0) {
+      els.backfillSub.textContent = `还有 ${missingRecords.length} 词缺语境、${dictUpgradeRecords.length} 词可优化词典例句（保留原句），支持暂停续跑`;
+    } else if (dictUpgradeRecords.length > 0) {
+      els.backfillSub.textContent = `有 ${dictUpgradeRecords.length} 词仍为词典例句，可批量升级为个性化例句（保留原句）`;
+    } else {
+      els.backfillSub.textContent = `还有 ${missingRecords.length} 个词缺语境句，补齐时自动回退词典，支持暂停续跑`;
+    }
     els.backfillRunBtn.disabled = false;
     els.backfillRunBtn.textContent = '补齐例句';
   }
@@ -1115,7 +1176,8 @@ function applyBatchResultsToChunk(chunkRecords, results) {
     if (!rec) continue;
     resolvedIds.add(rec.id);
     if (item.skipped) continue;
-    if (!item.sentence || rec.context_source === 'user' || String(rec.context_sentence || '').trim()) continue;
+    // Allow AI results to upgrade missing or dictionary sentences; NEVER overwrite user originals or existing AI sentences.
+    if (!item.sentence || rec.context_source === 'user' || rec.context_source === 'ai') continue;
     applyResolvedExampleToRecord(rec, {
       example: item.sentence,
       context_source: 'ai',
@@ -1124,7 +1186,7 @@ function applyBatchResultsToChunk(chunkRecords, results) {
     addedCount += 1;
   }
 
-  const remaining = chunkRecords.filter(r => !resolvedIds.has(r.id) && r.context_source !== 'user' && !String(r.context_sentence || '').trim());
+  const remaining = chunkRecords.filter(r => !resolvedIds.has(r.id) && r.context_source !== 'user' && r.context_source !== 'ai');
   return { addedCount, resolvedIds, remaining };
 }
 
@@ -1135,7 +1197,8 @@ async function runBatchBackfill() {
     els.backfillRunBtn.textContent = '暂停中…';
     return;
   }
-  const targets = state.records.filter(r => !String(r.context_sentence || '').trim() && r.dataFlag !== 'needs_check' && r.context_source !== 'user');
+  let useAi = canUseBackendAiNow();
+  const targets = getBackfillTargets(useAi);
   if (!targets.length) return;
 
   state.isBackfilling = true;
@@ -1143,7 +1206,6 @@ async function runBatchBackfill() {
   els.backfillRunBtn.disabled = false;
   els.backfillRunBtn.textContent = '暂停';
 
-  let useAi = Boolean(!FIXTURE_MODE && state.backendV2Ready && state.backendAiEnabled && state.isOnline);
   const dictFallbackQueue = [];
   let checked = 0;
   let added = 0;
@@ -1161,7 +1223,8 @@ async function runBatchBackfill() {
 
     const rawChunk = targets.slice(idx, idx + batchSize);
     idx += rawChunk.length;
-    const chunk = rawChunk.filter(r => r.context_source !== 'user' && !String(r.context_sentence || '').trim());
+    // AI pass upgrades empty AND dictionary-only sentences while leaving user originals & already-AI sentences untouched.
+    const chunk = rawChunk.filter(r => r.context_source !== 'user' && r.context_source !== 'ai');
     if (!chunk.length) {
       checked += rawChunk.length;
       continue;
@@ -1247,13 +1310,16 @@ async function runBatchBackfill() {
     dictFallbackQueue.push(...targets.slice(idx));
   }
 
+  const emptyOnlyFallback = dictFallbackQueue.filter(r => !String(r.context_sentence || '').trim() && r.context_source !== 'user');
+  checked += dictFallbackQueue.length - emptyOnlyFallback.length;
+
   let dIdx = 0;
-  while (dIdx < dictFallbackQueue.length && !stoppedForPause) {
+  while (dIdx < emptyOnlyFallback.length && !stoppedForPause) {
     if (state.backfillPaused) {
       stoppedForPause = true;
       break;
     }
-    const chunk = dictFallbackQueue.slice(dIdx, dIdx + 2);
+    const chunk = emptyOnlyFallback.slice(dIdx, dIdx + 2);
     dIdx += chunk.length;
     const results = await Promise.all(chunk.map(r => fetchDictionaryContext(r.word, { cache: state.contextCache })));
     results.forEach((info, cIdx) => {
@@ -1271,7 +1337,7 @@ async function runBatchBackfill() {
     writeContextCache(state.contextCache);
     persistState();
     els.backfillSub.textContent = `已检查 ${checked} / ${targets.length} · 已补齐 ${added} 句`;
-    if (dIdx < dictFallbackQueue.length && !state.backfillPaused) {
+    if (dIdx < emptyOnlyFallback.length && !state.backfillPaused) {
       await sleepRespectingPause(200);
     }
   }
@@ -1467,6 +1533,7 @@ function queueMutation(actionId, action, rec) {
 function switchTab(tab) {
   stopAudio();
   resetSwipe();
+  closeWordPopover();
   state.tab = tab;
   state.isFlipped = false;
   state.isEditingContext = false;
@@ -1477,6 +1544,7 @@ function switchTab(tab) {
 
 function startSession() {
   if (!remainingWordIds().length) { state.view = 'complete'; render(); return; }
+  closeWordPopover();
   state.tab = 'today';
   state.isFlipped = false;
   state.isEditingContext = false;
@@ -1487,6 +1555,7 @@ function startSession() {
 
 function flipCard() {
   if (state.isFlipped) return;
+  closeWordPopover();
   state.isFlipped = true;
   renderReviewCard();
 }
@@ -1494,6 +1563,7 @@ function flipCard() {
 function openInlineEditor(flipFirst) {
   const rec = currentWordRecord();
   if (!rec) return;
+  closeWordPopover();
   if (flipFirst && !state.isFlipped) state.isFlipped = true;
   state.isEditingContext = true;
   renderReviewCard();
@@ -1507,6 +1577,7 @@ function openInlineEditor(flipFirst) {
 function gradeCurrent(rating) {
   const rec = currentWordRecord();
   if (!rec || !state.isFlipped) return;
+  closeWordPopover();
   const now = new Date();
   const next = computeNextSrs(rec, rating, now, { timeZone: STUDY_TIMEZONE, rolloverHour: STUDY_ROLLOVER_HOUR });
   const actionId = createActionId('rev');
@@ -1882,15 +1953,260 @@ function setInlineFeedback(el, msg, tone = '') {
 
 function renderHighlightedText(el, sentence, targetWord) {
   el.textContent = '';
-  for (const seg of highlightTargetInSentence(sentence, targetWord)) {
-    if (seg.highlight) {
+  for (const seg of tokenizeSentenceForLookup(sentence, targetWord)) {
+    if (!seg.isWord) {
+      el.appendChild(document.createTextNode(seg.text));
+      continue;
+    }
+    const span = document.createElement('span');
+    span.className = 'ctx-word';
+    span.dataset.word = seg.lookupWord;
+    span.textContent = seg.text;
+    if (seg.isTarget) {
       const mark = document.createElement('mark');
-      mark.textContent = seg.text;
+      mark.appendChild(span);
       el.appendChild(mark);
     } else {
-      el.appendChild(document.createTextNode(seg.text));
+      el.appendChild(span);
     }
   }
+}
+
+const wordHoldState = {
+  timer: 0,
+  hoverTimer: 0,
+  pointerId: null,
+  startX: 0,
+  startY: 0,
+  hoverWordEl: null,
+};
+
+function cancelWordHold() {
+  if (wordHoldState.timer) {
+    clearTimeout(wordHoldState.timer);
+    wordHoldState.timer = 0;
+  }
+  wordHoldState.pointerId = null;
+}
+
+function cancelWordHover() {
+  if (wordHoldState.hoverTimer) {
+    clearTimeout(wordHoldState.hoverTimer);
+    wordHoldState.hoverTimer = 0;
+  }
+  wordHoldState.hoverWordEl = null;
+}
+
+function bindSentenceWordLookup(container) {
+  if (!container) return;
+
+  container.addEventListener('pointerdown', e => {
+    const wordEl = e.target.closest('.ctx-word');
+    if (!wordEl) return;
+    if (e.pointerType === 'mouse') return;
+
+    cancelWordHold();
+    wordHoldState.pointerId = e.pointerId;
+    wordHoldState.startX = e.clientX;
+    wordHoldState.startY = e.clientY;
+
+    wordHoldState.timer = window.setTimeout(() => {
+      wordHoldState.timer = 0;
+      state.suppressNextFlip = true;
+      window.setTimeout(() => { state.suppressNextFlip = false; }, 400);
+      // Abort any pending swipe-to-grade so releasing finger won't grade the card.
+      resetSwipe();
+      const rec = currentWordRecord();
+      if (rec?.context_sentence) {
+        void openWordPopover(wordEl.dataset.word, wordEl, rec.context_sentence, rec.source_ref || '');
+      }
+    }, 450);
+  });
+
+  container.addEventListener('pointermove', e => {
+    if (!wordHoldState.timer || e.pointerId !== wordHoldState.pointerId) return;
+    if (Math.hypot(e.clientX - wordHoldState.startX, e.clientY - wordHoldState.startY) > 10) {
+      cancelWordHold();
+    }
+  });
+
+  const endHold = e => {
+    if (wordHoldState.pointerId === e.pointerId) cancelWordHold();
+  };
+  container.addEventListener('pointerup', endHold);
+  container.addEventListener('pointercancel', endHold);
+
+  container.addEventListener('contextmenu', e => {
+    if (e.target.closest('.ctx-word')) e.preventDefault();
+  });
+
+  // Desktop: direct click opens immediately (without flipping front card).
+  container.addEventListener('click', e => {
+    const wordEl = e.target.closest('.ctx-word');
+    if (!wordEl) return;
+    if (!window.matchMedia?.('(hover: hover) and (pointer: fine)').matches) return;
+    e.stopPropagation();
+    cancelWordHover();
+    const rec = currentWordRecord();
+    if (rec?.context_sentence) {
+      void openWordPopover(wordEl.dataset.word, wordEl, rec.context_sentence, rec.source_ref || '');
+    }
+  });
+
+  // Desktop: gentle hover-after-delay preview.
+  container.addEventListener('mouseover', e => {
+    if (!window.matchMedia?.('(hover: hover) and (pointer: fine)').matches) return;
+    const wordEl = e.target.closest('.ctx-word');
+    if (!wordEl || wordEl === wordHoldState.hoverWordEl) return;
+    cancelWordHover();
+    wordHoldState.hoverWordEl = wordEl;
+    wordHoldState.hoverTimer = window.setTimeout(() => {
+      wordHoldState.hoverTimer = 0;
+      const rec = currentWordRecord();
+      if (rec?.context_sentence && wordEl.isConnected) {
+        void openWordPopover(wordEl.dataset.word, wordEl, rec.context_sentence, rec.source_ref || '');
+      }
+    }, 450);
+  });
+
+  container.addEventListener('mouseout', e => {
+    const wordEl = e.target.closest('.ctx-word');
+    if (!wordEl) return;
+    if (!e.relatedTarget || !wordEl.contains(e.relatedTarget)) {
+      cancelWordHover();
+    }
+  });
+}
+
+async function openWordPopover(rawWord, anchorEl, sentence, sourceRef = '') {
+  const word = String(rawWord || '').trim().toLowerCase();
+  if (!word || !anchorEl) return;
+
+  if (state.popoverAnchorEl) state.popoverAnchorEl.classList.remove('pop-active');
+  state.popoverAnchorEl = anchorEl;
+  anchorEl.classList.add('pop-active');
+
+  const seq = ++state.popoverSeq;
+  state.popoverWord = word;
+  state.popoverSentence = String(sentence || '').trim();
+  state.popoverSourceRef = String(sourceRef || '').trim();
+  state.popoverLookupMeta = null;
+
+  els.popWord.textContent = word;
+  els.popPhonetic.textContent = '';
+  const existing = findByLemmaOrWord(word);
+  if (existing) {
+    els.popAddBtn.textContent = '已收藏';
+    els.popAddBtn.dataset.saved = 'true';
+    els.popAddBtn.disabled = true;
+    els.popMeaning.textContent = existing.short_meaning || '查词中…';
+  } else {
+    els.popAddBtn.textContent = '+ 加入词库';
+    delete els.popAddBtn.dataset.saved;
+    els.popAddBtn.disabled = true;
+    els.popMeaning.textContent = '查词中…';
+  }
+
+  els.wordPopover.hidden = false;
+  positionWordPopover(anchorEl);
+
+  // Dictionary-only lookup — strictly 0 AI quota consumed!
+  const details = await lookupWordDetails(word, { cache: state.contextCache });
+  if (seq !== state.popoverSeq) return;
+  writeContextCache(state.contextCache);
+
+  state.popoverLookupMeta = details;
+  els.popPhonetic.textContent = details.phonetic || '';
+  els.popMeaning.textContent = details.short_meaning
+    || existing?.short_meaning
+    || '暂无简明释义，可加入后编辑补充';
+
+  const latestExisting = findByLemmaOrWord(word);
+  if (latestExisting) {
+    els.popAddBtn.textContent = '已收藏';
+    els.popAddBtn.dataset.saved = 'true';
+    els.popAddBtn.disabled = true;
+  } else {
+    els.popAddBtn.textContent = '+ 加入词库';
+    delete els.popAddBtn.dataset.saved;
+    els.popAddBtn.disabled = false;
+  }
+  positionWordPopover(anchorEl);
+}
+
+function positionWordPopover(anchorEl) {
+  const rect = anchorEl.getBoundingClientRect();
+  const pop = els.wordPopover;
+  const popW = pop.offsetWidth || 280;
+  const popH = pop.offsetHeight || 120;
+  const vw = window.innerWidth;
+  const vh = window.innerHeight;
+  const margin = 12;
+
+  let left = rect.left + rect.width / 2 - popW / 2;
+  left = Math.max(margin, Math.min(vw - popW - margin, left));
+
+  let top = rect.top - popH - 10;
+  if (top < margin) {
+    top = rect.bottom + 10;
+  }
+  if (top + popH > vh - margin) {
+    top = Math.max(margin, vh - popH - margin);
+  }
+
+  pop.style.left = `${Math.round(left)}px`;
+  pop.style.top = `${Math.round(top)}px`;
+}
+
+function addWordFromPopover() {
+  const word = state.popoverWord;
+  if (!word || findByLemmaOrWord(word)) return;
+
+  const details = state.popoverLookupMeta || {};
+  const now = new Date();
+  const nowIso = now.toISOString();
+  const todayKey = getStudyDayKey(now, { timeZone: STUDY_TIMEZONE, rolloverHour: STUDY_ROLLOVER_HOUR });
+  const actionId = createActionId('pop');
+  const shortMeaning = String(details.short_meaning || '').trim() || '待补释义';
+
+  const rec = buildNewUserRecord({
+    word,
+    short_meaning: shortMeaning,
+    pos: details.pos || '',
+    phonetic: details.phonetic || '',
+    translation: details.translation || shortMeaning,
+    service: details.service || 'Web lookup',
+    context_sentence: state.popoverSentence,
+    context_source: state.popoverSentence ? 'user' : 'placeholder',
+    source_ref: state.popoverSourceRef,
+    todayKey,
+    nowIso,
+    actionId,
+  });
+
+  state.records.unshift(rec);
+  queueMutation(actionId, 'upsert', rec);
+  persistState();
+  renderSyncUI();
+
+  els.popAddBtn.textContent = '已收藏';
+  els.popAddBtn.dataset.saved = 'true';
+  els.popAddBtn.disabled = true;
+}
+
+function closeWordPopover() {
+  cancelWordHold();
+  cancelWordHover();
+  state.popoverSeq += 1;
+  state.popoverWord = '';
+  state.popoverSentence = '';
+  state.popoverSourceRef = '';
+  state.popoverLookupMeta = null;
+  if (state.popoverAnchorEl) {
+    state.popoverAnchorEl.classList.remove('pop-active');
+    state.popoverAnchorEl = null;
+  }
+  if (els.wordPopover) els.wordPopover.hidden = true;
 }
 
 async function speakWord(word) {

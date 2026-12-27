@@ -366,6 +366,45 @@ export function highlightTargetInSentence(sentence, targetWord) {
   return segments;
 }
 
+/**
+ * Splits a sentence into alternating plain-text and interactive word segments so
+ * every word inside an example sentence supports long-press/click/hover lookup.
+ */
+export function tokenizeSentenceForLookup(sentence, targetWord = '') {
+  const text = String(sentence || '');
+  if (!text) return [];
+  const targetClean = String(targetWord || '').trim().toLowerCase();
+  const targetEsc = targetClean.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const targetRe = targetClean
+    ? new RegExp(`^${targetEsc}(?:s|es|ed|d|ing|ly)?$`, 'i')
+    : null;
+  const wordRe = /[A-Za-z]+(?:['’-][A-Za-z]+)*/g;
+  const segments = [];
+  let cursor = 0;
+  let match;
+
+  while ((match = wordRe.exec(text)) !== null) {
+    const start = match.index;
+    const raw = match[0];
+    if (start > cursor) {
+      segments.push({ text: text.slice(cursor, start), isWord: false, lookupWord: '', isTarget: false });
+    }
+    const normalized = raw.replace(/’/g, "'").replace(/^['-]+|['-]+$/g, '').toLowerCase();
+    const isTarget = Boolean(targetRe && targetRe.test(raw));
+    segments.push({
+      text: raw,
+      isWord: normalized.length >= 2,
+      lookupWord: normalized,
+      isTarget,
+    });
+    cursor = start + raw.length;
+  }
+  if (cursor < text.length) {
+    segments.push({ text: text.slice(cursor), isWord: false, lookupWord: '', isTarget: false });
+  }
+  return segments;
+}
+
 function fetchWithTimeoutInit(fetchImpl, url, init = {}, timeoutMs = 15000) {
   if (init.signal || typeof AbortController === 'undefined') {
     return fetchImpl(url, init);
