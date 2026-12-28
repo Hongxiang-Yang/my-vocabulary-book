@@ -165,3 +165,78 @@ test('failed media playback falls back to local English speech', async () => {
   await sound.show(first);
   assert.deepEqual(spoken.map(u => [u.text, u.lang]), [['one', 'en-US']]);
 });
+
+test('a delayed AudioContext resume still sounds exactly once and respects subsequent mute', async () => {
+  for (const mute of [false, true]) {
+    const { sound, browser, tones } = setup();
+    let resume;
+    browser.AudioContext.prototype.resume = function () {
+      return new Promise(resolve => { resume = () => { this.state = 'running'; resolve(); }; });
+    };
+    sound.grade(RATING.HARD);
+    assert.equal(tones.length, 0);
+    if (mute) sound.setEnabled(false);
+    resume();
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(tones.length, mute ? 0 : 1);
+  }
+});
+
+test('iOS primes the speech and media paths once, synthesizes three audible PCM cues and re-arms on return', async () => {
+  const { browser } = setup();
+  const players = [], speech = [], session = { type: 'auto' };
+  browser.navigator = { userAgent: 'iPhone', audioSession: session };
+  browser.Audio = class {
+    constructor() { players.push(this); this.clips = []; }
+    play() { this.clips.push(this.src); return Promise.resolve(); }
+    pause() { this.paused = true; }
+  };
+  browser.speechSynthesis.speak = utterance => speech.push(utterance);
+  const sound = createReviewSound({ enabled: true, getAudioUrl: word => word }, browser);
+  sound.unlock();
+  sound.unlock();
+  assert.equal(session.type, 'playback');
+  assert.equal(players.length, 2);
+  assert.equal(speech.length, 1);
+  assert.equal(speech[0].volume, 0);
+  await sound.show(first);
+  assert.equal(players[0].clips.at(-1), 'one');
+  for (const rating of [RATING.AGAIN, RATING.HARD, RATING.GOOD]) sound.grade(rating);
+  const cues = players[1].clips.slice(1);
+  assert.equal(new Set(cues).size, 3);
+  for (const url of cues) {
+    const buffer = Buffer.from(url.split(',')[1], 'base64');
+    assert.equal(buffer.toString('ascii', 0, 4), 'RIFF');
+    assert.equal(buffer.readUInt32LE(40), buffer.length - 44);
+    assert.equal(buffer.readUInt32LE(40) / buffer.readUInt32LE(28), 0.13);
+    const samples = Array.from({ length: (buffer.length - 44) / 2 }, (_, i) => buffer.readInt16LE(44 + 2 * i));
+    assert.ok(Math.max(...samples) > 4000 && Math.min(...samples) < -4000);
+  }
+  sound.suspend();
+  assert.ok(players.every(p => p.paused));
+  assert.equal(session.type, 'auto');
+  sound.unlock();
+  assert.equal(speech.length, 2);
+  sound.setEnabled(false);
+  const previous = players[1].clips.length;
+  sound.grade(RATING.GOOD);
+  sound.unlock();
+  assert.equal(players[1].clips.length, previous);
+  assert.equal(session.type, 'auto');
+});
+
+test('iPad desktop mode falls back to local speech and oscillator when media playback fails', async () => {
+  const { browser, tones, spoken } = setup();
+  browser.navigator = { platform: 'MacIntel', maxTouchPoints: 5 };
+  browser.Audio.prototype.play = async function () {
+    if (this.src === 'one') throw new DOMException('blocked', 'NotAllowedError');
+    if (this.src.length > 3000) throw new Error('unavailable');
+  };
+  const sound = createReviewSound({ enabled: true, getAudioUrl: word => word }, browser);
+  sound.unlock();
+  await sound.show(first);
+  assert.equal(spoken.at(-1).text, 'one');
+  sound.grade(RATING.HARD);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(tones.length, 1);
+});

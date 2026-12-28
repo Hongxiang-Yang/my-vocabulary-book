@@ -67,3 +67,41 @@ export function bindSentenceWordLookup(card, lookup) {
     },
   };
 }
+
+// Use pointer releases, not both click and dblclick: iOS can synthesize mouse
+// events after a tap. A hold, drag or a different target breaks the sequence.
+export function bindDoubleTap(front, onDoubleTap) {
+  const doc = front.ownerDocument;
+  let down, last;
+  function reset() { down = last = null; }
+  function moved(e, origin, limit) {
+    return Math.hypot(e.clientX - origin.x, e.clientY - origin.y) > limit;
+  }
+  doc.addEventListener('pointerdown', e => {
+    if (!front.contains(e.target) || !e.isPrimary || e.button !== 0 || down) {
+      reset();
+      return;
+    }
+    down = { id: e.pointerId, x: e.clientX, y: e.clientY, time: e.timeStamp };
+  }, true);
+  doc.addEventListener('pointermove', e => {
+    if (down && down.id === e.pointerId && moved(e, down, 10)) reset();
+  }, true);
+  doc.addEventListener('pointerup', e => {
+    if (!down || e.pointerId !== down.id) return;
+    if (!front.contains(e.target) || moved(e, down, 10) || e.timeStamp - down.time > 300) {
+      reset();
+      return;
+    }
+    down = null;
+    if (last && e.pointerType === last.type && e.timeStamp - last.time <= 360 && !moved(e, last, 36)) {
+      reset();
+      onDoubleTap();
+    } else {
+      last = { time: e.timeStamp, x: e.clientX, y: e.clientY, type: e.pointerType };
+    }
+  }, true);
+  doc.addEventListener('pointercancel', reset, true);
+  doc.defaultView.addEventListener('blur', reset);
+  return reset;
+}

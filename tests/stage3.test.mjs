@@ -59,3 +59,13 @@ test('ratingFromSwipe respects exact threshold boundaries', () => {
   assert.equal(ratingFromSwipe(87, 88), null);
   assert.equal(ratingFromSwipe(88, 88), RATING.GOOD);
 });
+
+test('dominant downward swipes grade hard, with no upward, short or diagonal grades', () => {
+  assert.equal(ratingFromSwipe(8, 88, 88), RATING.HARD);
+  assert.equal(ratingFromSwipe(0, 88, 87), null);
+  assert.equal(ratingFromSwipe(4, 88, -100), null);
+  assert.equal(ratingFromSwipe(110, 88, 110), null);
+  assert.equal(ratingFromSwipe(-110, 88, 90), null);
+  assert.equal(ratingFromSwipe(-110, 88, 10), RATING.AGAIN);
+  assert.equal(ratingFromSwipe(110, 88, -10), RATING.GOOD);
+});

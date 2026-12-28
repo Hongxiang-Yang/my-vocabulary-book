@@ -416,7 +416,9 @@ export function computeStreakDays(records, now = new Date(), options = {}) {
   return streak;
 }
 
-export function ratingFromSwipe(deltaX, thresholdPx = 88) {
+export function ratingFromSwipe(deltaX, thresholdPx = 88, deltaY = 0) {
+  if (deltaY >= thresholdPx && deltaY > Math.abs(deltaX) * 1.25) return RATING.HARD;
+  if (Math.abs(deltaY) * 1.25 >= Math.abs(deltaX)) return null;
   if (deltaX <= -thresholdPx) return RATING.AGAIN;
   if (deltaX >= thresholdPx) return RATING.GOOD;
   return null;

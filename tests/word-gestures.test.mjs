@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { bindSentenceWordLookup } from '../src/word-gestures.js';
+import { bindDoubleTap, bindSentenceWordLookup } from '../src/word-gestures.js';
 
 function setup(hover = true) {
   const listeners = {};
@@ -138,4 +138,51 @@ test('secondary mouse buttons do not start lookup', () => {
     tick(2000);
   }
   assert.deepEqual(calls, []);
+});
+
+function tapping(type) {
+  const handlers = {};
+  const addEventListener = (key, callback) => { handlers[key] = callback; };
+  const front = { ownerDocument: { addEventListener, defaultView: { addEventListener } }, contains: target => target === front };
+  let flips = 0;
+  const reset = bindDoubleTap(front, () => flips++);
+  function fire(key, timeStamp, x = 0, extra = {}) {
+    handlers[key]({ timeStamp, clientX: x, clientY: 0, pointerId: 1, pointerType: type,
+      target: front, isPrimary: true, button: 0, ...extra });
+  }
+  function tap(time, x = 0) {
+    fire('pointerdown', time, x);
+    fire('pointerup', time + 40, x);
+  }
+  return { fire, reset, tap, count: () => flips };
+}
+
+test('mouse and touch require two nearby short taps, with no extra flip on a third', () => {
+  for (const type of ['touch', 'mouse']) {
+    const { tap, count } = tapping(type);
+    tap(0);
+    assert.equal(count(), 0);
+    tap(260, 12);
+    assert.equal(count(), 1);
+    tap(380, 12);
+    assert.equal(count(), 1);
+  }
+});
+
+test('a slow tap, distant tap, long press, drag, cancellation or card change cannot complete a pair', () => {
+  for (const action of ['slow', 'far', 'hold', 'drag', 'cancel', 'change', 'outside', 'secondary']) {
+    const { tap, reset, fire, count } = tapping('touch');
+    tap(0);
+    if (action === 'slow') tap(500);
+    if (action === 'far') tap(130, 80);
+    if (action === 'hold') { fire('pointerdown', 110); fire('pointerup', 750); tap(850); }
+    if (action === 'drag') {
+      fire('pointerdown', 100); fire('pointermove', 110, 40); fire('pointerup', 140); tap(220);
+    }
+    if (action === 'cancel') { fire('pointerdown', 100); fire('pointercancel', 120); tap(170); }
+    if (action === 'change') { reset(); tap(150); }
+    if (action === 'outside') { fire('pointerdown', 100, 0, { target: null }); tap(150); }
+    if (action === 'secondary') { fire('pointerdown', 100, 0, { isPrimary: false }); tap(150); }
+    assert.equal(count(), 0, action);
+  }
 });

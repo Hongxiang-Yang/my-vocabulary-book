@@ -75,7 +75,7 @@
           <div class="review-header">
             <button id="backTodayBtn" class="link-btn" type="button">← Today</button>
             <span id="reviewCounter" class="review-counter">1 / 10</span>
-            <span id="reviewMetaHint" class="review-hint">左忘 · 右记</span>
+            <span id="reviewMetaHint" class="review-hint">左忘 · 下模糊 · 右记</span>
           </div>
           <div class="progress-track slim" role="progressbar" aria-valuemin="0" aria-valuemax="10" aria-valuenow="1" id="reviewProgressBar">
             <div id="reviewProgressFill" class="progress-fill" style="width: 10%;"></div>
@@ -84,6 +84,7 @@
           <div class="card-stage">
             <article id="flashcard" class="flashcard" aria-live="polite">
               <div id="swipeLeftHint" class="swipe-pill left" aria-hidden="true">忘了 · 明天</div>
+              <div id="swipeDownHint" class="swipe-pill down" aria-hidden="true">模糊</div>
               <div id="swipeRightHint" class="swipe-pill right" aria-hidden="true">记得</div>
 
               <div class="card-top">
@@ -102,12 +103,12 @@
               </div>
 
               <!-- Front (quiet when no context sentence exists) -->
-              <div id="cardFront" class="card-face card-front" role="button" tabindex="0" aria-label="点击翻卡查看释义">
+              <div id="cardFront" class="card-face card-front" role="button" tabindex="0" aria-label="双击翻卡查看释义">
                 <div id="frontWord" class="card-word">—</div>
                 <div id="frontContextWrap" class="context-box" hidden>
                   <p id="frontContext" class="context-sentence"></p>
                 </div>
-                <p class="flip-cue">轻点翻面</p>
+                <p class="flip-cue">双击翻面</p>
               </div>
 
               <!-- Back -->
@@ -174,7 +175,7 @@
                 <small id="intGood">4天后</small>
               </button>
             </div>
-            <p id="swipeTip" class="swipe-tip" hidden>可左右滑卡片快速评分（左忘 / 右记）</p>
+            <p id="swipeTip" class="swipe-tip" hidden>← 忘了　 ↓ 模糊　 记得 →</p>
           </div>
         </section>
 
@@ -352,9 +353,12 @@
             <div class="setting-row">
               <div>
                 <strong>音效</strong>
-                <small>新卡自动读词，滑动或点按评分时播放提示音</small>
+                <small>新卡自动读词，评分时播放提示音</small>
               </div>
-              <input id="soundCheckbox" class="toggle-switch" type="checkbox" aria-label="启用读音与评分音效">
+              <div class="sound-controls">
+                <button id="soundPreview" type="button" class="small-ghost" aria-label="试听提示音和单词 hello">试听</button>
+                <input id="soundCheckbox" class="toggle-switch" type="checkbox" aria-label="启用读音与评分音效">
+              </div>
             </div>
           </div>
 
