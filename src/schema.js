@@ -114,6 +114,7 @@ export function extractMetaFromRecord(record) {
     collocations: Array.isArray(record?.collocations)
       ? record.collocations.slice(0, MAX_COLLOCATIONS)
       : (Array.isArray(existing.collocations) ? existing.collocations.slice(0, MAX_COLLOCATIONS) : []),
+    context_translation: record?.context_translation ?? existing.context_translation ?? '',
     context_sentence: record?.context_sentence ?? existing.context_sentence ?? '',
     context_source: record?.context_source ?? existing.context_source ?? 'placeholder',
     source_ref: record?.source_ref ?? existing.source_ref ?? '',
@@ -205,6 +206,7 @@ export function mergeRecordConflict(localRecord, remoteRecord) {
     metaRev: Math.max(localMeta.metaRev, remoteMeta.metaRev),
     updated_at: winnerMeta.updated_at || loserMeta.updated_at,
     // Always respect context priority: user > ai > dictionary > placeholder
+    context_translation: (pickLoserCtx ? loserMeta : winnerMeta).context_translation || '',
     context_sentence: pickLoserCtx ? loserMeta.context_sentence : (winnerMeta.context_sentence || loserMeta.context_sentence),
     context_source: pickLoserCtx ? loserMeta.context_source : (winnerHasCtx ? winnerMeta.context_source : loserMeta.context_source),
     source_ref: winnerMeta.source_ref || loserMeta.source_ref || '',

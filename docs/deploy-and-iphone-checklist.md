@@ -1,24 +1,14 @@
 # 部署更新、Easydict 升级与 iPhone 安装步骤清单
 
-> 当前分支 `feat/v3-persona-popover-easydict` 处于**验收门禁**，**尚未合并 `main`**。以下步骤供验收通过后依次执行。
+语境句翻译需要更新 Apps Script。今日进度同步、手动编辑翻译和读音预加载可直接使用。
 
----
+## 第一步　更新已有后端
 
-## 第一步：更新后端 `gas/Code.gs`（启用个性化多场景 Prompt）
-
-1. 打开对应 Apps Script 项目 → 用本仓库 [Code.gs](file:///home/antigravity/Hongxiang-Yang/my-vocabulary-book/gas/Code.gs) 覆盖粘贴 → 保存（原有 Script Properties `GEMINI_API_KEY` 等**全部保留不动**）。
-2. `部署` → `管理部署` → 点铅笔编辑 → 版本选 **「新版本」** → 部署（保留原 Web App URL，避免 Easydict 换地址）。
-3. **验证 `ping` 与个性化例句试跑**（注意 **不要加 `-X POST`**，否则 `curl -L` 会在 Google 302 跳转后仍发 POST 触发 Page Not Found）：
-   ```bash
-   curl -sS -L -H "Content-Type: text/plain;charset=utf-8" \
-     -d '{"action":"ping"}' \
-     "https://script.google.com/macros/s/AKfycbwxWjvL0dOFZKD3q0i0e2rrKqNZTo90HSa3szxh9Y68OMMTDiTYrN_R6RKdgyUouEha/exec"
-
-   curl -sS -L -H "Content-Type: text/plain;charset=utf-8" \
-     -d '{"action":"ai_example","word":"infer","meaning":"推断","pos":"v.","save":false}' \
-     "https://script.google.com/macros/s/AKfycbwxWjvL0dOFZKD3q0i0e2rrKqNZTo90HSa3szxh9Y68OMMTDiTYrN_R6RKdgyUouEha/exec"
-   ```
-4. 合并前端上线后，打开 **「词库 → 补齐例句」**，会自动按 `35` 词/批打包走 `gemini-helium`（受 12/20 RPD 与 12.5s 间隔保护），把无例句和**纯词典例句**升级为多场景个性化例句（**用户原句永不覆盖**）。
+1. 将 [Code.gs](../gas/Code.gs) 的完整内容粘贴到现有 Apps Script 项目并保存。保留脚本属性中的 API 密钥和额度设置，表格无需增列。
+2. 打开「部署 → 管理部署」，编辑现有 Web 应用，选择「新版本」再部署，保留原地址。只保存源文件不会更新运行中的版本。
+3. 重新打开单词书。新版 `ping` 返回 `contextTranslation: true`。启用 AI 后，单条和批量生成会同时返回英文和简体中文，分别存入 `meta_json` 的 `context_sentence` 和 `context_translation`。
+4. 打开「词库 → 补齐翻译」，只会向现有 AI 批量接口发送缺少译文的语境句及对应词和 ID。保持原句和已有译文，沿用原批次大小、间隔和额度限制。暂停后可再次点击继续。需要改译文时，点击词条，编辑「语境句中文翻译」并保存。普通复习和回顾时仅在翻面后显示译文。
+5. 开启声音后，今日名单会优先预取待复习词的录音，同时最多下载 3 条。尚未就绪或音频不可用时立即尝试系统英语语音。关闭声音会中止预取并释放录音。
 
 ---
 
@@ -46,12 +36,12 @@
 
 ## 第三步：合并与上线确认
 
-1. 验收通过后再合并 `feat/v3-persona-popover-easydict` 到 `main` 并推送。
+1. 确认要发布的变更已合并并推送至 `main`。
 2. 等待 GitHub Pages 构建完成后，打开 https://hongxiang-yang.github.io/my-vocabulary-book/ 刷新确认：
-   - **「我的 → 离线应用（PWA）」**显示 **`离线缓存已就绪（hv-shell-v14）`**。
+   - **「我的 → 离线应用（PWA）」**显示 **`离线缓存已就绪（hv-shell-v15）`**。
    - 两台设备连接同一后端。第一台完成部分评分，待同步结束后，第二台重新打开，应接续该名单。完成后两台设备的今日小结、忘词数和回顾顺序相同。
    - 离线评分后恢复联网，检查待同步队列清空。重复评分同一词只占一个今日名额。跨日后重新生成名单。
-   - 本次同步复用 V2 的 review、patch_meta 与 meta_json，无需更新 Code.gs。开始复习或变更名单时保存 todayPlan，逐词评分记录决定已完成及忘词集合。
+   - 今日进度同步复用 V2 的 review、patch_meta 与 meta_json。开始复习或变更名单时保存 todayPlan，逐词评分记录决定已完成及忘词集合。
    - 卡片背面直接显示简短中文释义，完整译文在下方「详细释义」中展开。
    - 首页和完成页的日期只显示年月日。完成后点「回顾今日」，可以翻卡、前后切换和返回小结。回顾中滑动或按数字键不评分，结束后复习记录、排期和今日进度保持不变。
    - 词库默认按字母顺序排列。测试「最近添加」从新到旧、「下次复习时间」从早到晚，搜索与筛选后顺序仍然正确。

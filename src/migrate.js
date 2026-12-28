@@ -188,13 +188,16 @@ function buildV2FromLegacy(raw, schedule) {
   const parsed = parseLegacyTranslation(translation, service, word);
   const dataFlag = detectDataFlag({ word, translation, service }, parsed);
 
-  const contextSentence = (!dataFlag && parsed.embeddedExample) ? parsed.embeddedExample : '';
-  const contextSource = contextSentence ? 'dictionary' : 'placeholder';
+  // GAS may have generated a bilingual example before the first review
+  // supplied a V2 schedule. Keep that pair when migrating the legacy row.
+  const saved = extractMetaFromRecord(raw);
+  const contextSentence = saved.context_sentence || (!dataFlag && parsed.embeddedExample) || '';
+  const contextSource = saved.context_sentence ? saved.context_source : contextSentence ? 'dictionary' : 'placeholder';
 
   const meta = {
     schemaVersion: SCHEMA_VERSION,
-    metaRev: 1,
-    updated_at: schedule.nowIso,
+    metaRev: saved.metaRev,
+    updated_at: saved.updated_at || schedule.nowIso,
     srsState: schedule.srsState,
     due_at: dayKeyToDueIso(schedule.todayKey, schedule.dueOffsetDays),
     interval: schedule.interval,
@@ -206,6 +209,7 @@ function buildV2FromLegacy(raw, schedule) {
     pos: parsed.pos,
     phonetic: parsed.phonetic,
     collocations: parsed.collocations,
+    context_translation: saved.context_sentence ? saved.context_translation : '',
     context_sentence: contextSentence,
     context_source: contextSource,
     source_ref: '',

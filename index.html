@@ -119,6 +119,7 @@
                 </div>
 
                 <p id="backShortMeaning" class="short-meaning"></p>
+                <p id="backContextTranslation" class="context-translation" lang="zh-CN" hidden></p>
 
                 <div id="collocationsWrap" class="collocations" hidden>
                   <span class="mini-label">常用搭配</span>
@@ -316,6 +317,14 @@
             <button id="backfillRunBtn" class="small-primary" type="button">补齐例句</button>
           </div>
 
+          <div id="translateCard" class="backfill-card" hidden>
+            <div class="backfill-copy">
+              <strong id="translateTitle">语境句翻译</strong>
+              <small id="translateSub" aria-live="polite"></small>
+            </div>
+            <button id="translateRunBtn" class="small-primary" type="button">补齐翻译</button>
+          </div>
+
           <div id="libraryList" class="library-list" aria-live="polite"></div>
         </section>
 
@@ -431,6 +440,11 @@
               <button id="sheetFetchExampleBtn" class="link-btn small" type="button">获取例句</button>
             </div>
             <textarea id="sheetSentenceInput" class="capture-textarea compact" rows="3" placeholder="粘贴你在阅读中遇到的原句"></textarea>
+          </div>
+
+          <div class="field-group">
+            <label class="field-label" for="sheetTranslationInput">语境句中文翻译</label>
+            <textarea id="sheetTranslationInput" class="capture-textarea compact" rows="2" placeholder="可手动填写或修改，翻面后显示"></textarea>
           </div>
 
           <div class="field-group">
