@@ -1,4 +1,4 @@
-const SHELL_CACHE = 'hv-shell-v11';
+const SHELL_CACHE = 'hv-shell-v12';
 const DICT_CACHE = 'hv-dict-v2';
 
 const APP_SHELL_ASSETS = [
@@ -13,6 +13,7 @@ const APP_SHELL_ASSETS = [
   './icons/apple-touch-icon.png',
   './icons/favicon-32.png',
   './src/app.js',
+  './src/cards.js',
   './src/sound.js',
   './src/word-gestures.js',
   './src/schema.js',

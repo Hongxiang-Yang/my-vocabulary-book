@@ -410,7 +410,7 @@ body.in-review .shell {
 .back-head { display: flex; flex-wrap: wrap; align-items: baseline; gap: 8px; }
 .back-word { font-size: 24px; font-weight: 760; }
 .back-meta { font-size: 13px; color: var(--muted); }
-.short-meaning { margin: 0; font-size: 21px; font-weight: 680; line-height: 1.42; }
+.short-meaning { overflow-wrap: anywhere; margin: 0; font-size: 21px; font-weight: 680; line-height: 1.42; }
 .mini-label { display: block; font-size: 11px; font-weight: 700; color: var(--muted); margin-bottom: 6px; }
 
 .collocations ul { margin: 0; padding: 0; list-style: none; display: grid; gap: 6px; }
@@ -454,6 +454,7 @@ body.in-review .shell {
 }
 
 .action-dock { margin-top: auto; padding-top: 8px; }
+.recap-nav { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
 .grade-row { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; }
 .grade-btn {
   min-height: 60px; border-radius: 14px; display: flex; flex-direction: column;
@@ -542,7 +543,10 @@ body.in-review .shell {
 .capture-feedback[data-tone="bad"] { background: var(--bad-soft); color: var(--bad); }
 
 /* Library & Backfill */
-.library-head { display: grid; gap: 10px; }
+.library-head { display: grid; gap: 10px; min-width: 0; }
+.library-title-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+.library-title-row .section-title { margin: 0; }
+.library-title-row select { color: var(--text); min-height: 40px; }
 .chip-row { display: flex; gap: 7px; overflow-x: auto; padding-bottom: 2px; }
 .filter-chip {
   flex: 0 0 auto; padding: 6px 12px; border-radius: 999px; font-size: 12.5px; font-weight: 650;
@@ -591,6 +595,7 @@ body.in-review .shell {
 .setting-row:last-child { border-bottom: 0; }
 .setting-row strong { display: block; font-size: 14.5px; }
 .setting-row small { display: block; font-size: 12px; color: var(--muted); margin-top: 2px; }
+.library-title-row select,
 .setting-row select {
   height: 36px; padding: 0 10px; border-radius: 9px;
   border: 1px solid var(--line); background: var(--surface-soft); font-size: 13px;

@@ -51,7 +51,7 @@
         <section id="viewToday" class="view" hidden aria-labelledby="todayHeading">
           <div class="hero-card">
             <div class="hero-meta-row">
-              <span id="studyDayLabel" class="eyebrow">— · 伦敦学习日</span>
+              <span id="studyDayLabel" class="eyebrow">—</span>
               <span id="streakChip" class="streak-chip">连续 0 天</span>
             </div>
 
@@ -156,6 +156,10 @@
           </div>
 
           <div id="reviewActions" class="action-dock" hidden>
+            <div id="recapNav" class="recap-nav" hidden>
+              <button id="recapPrev" type="button" class="ghost-cta">上一个</button>
+              <button id="recapNext" type="button" class="primary-cta">下一个</button>
+            </div>
             <div id="gradeRow" class="grade-row" hidden>
               <button class="grade-btn again" type="button" data-rating="1">
                 <span class="grade-title">忘了</span>
@@ -178,6 +182,7 @@
         <section id="viewComplete" class="view" hidden aria-labelledby="completeHeading">
           <div class="complete-card">
             <div class="done-icon" aria-hidden="true">✓</div>
+            <time id="completeDate" class="eyebrow"></time>
             <h1 id="completeHeading" class="complete-title">今日完成</h1>
             <p id="completeSub" class="complete-sub">节奏很好，明天见。</p>
 
@@ -196,7 +201,8 @@
               </div>
             </div>
 
-            <button id="completeHomeBtn" class="primary-cta" type="button">回到 Today</button>
+            <button id="recapTodayBtn" class="primary-cta" type="button" hidden>回顾今日</button>
+            <button id="completeHomeBtn" class="ghost-cta" type="button">回到 Today</button>
             <button id="completeExtraBtn" class="ghost-cta" type="button" hidden>再加 5 个积压词</button>
           </div>
         </section>
@@ -283,7 +289,14 @@
         <!-- Tab 3: Library (search, filter, missing-context backfill, detail editor) -->
         <section id="viewLibrary" class="view" hidden aria-labelledby="libraryHeading">
           <div class="library-head">
-            <h1 id="libraryHeading" class="section-title">词库 <span id="libraryTotalCount" class="count-pill">0</span></h1>
+            <div class="library-title-row">
+              <h1 id="libraryHeading" class="section-title">词库 <span id="libraryTotalCount" class="count-pill">0</span></h1>
+              <select id="librarySort" aria-label="词库排序">
+                <option value="alphabet">字母顺序</option>
+                <option value="recent">最近添加</option>
+                <option value="due">下次复习时间</option>
+              </select>
+            </div>
             <input id="librarySearch" class="search-input" type="search" placeholder="搜索单词、释义、原句或来源…">
             <div class="chip-row" role="group" aria-label="词库筛选">
               <button class="filter-chip active" type="button" data-lib-filter="all">全部</button>
