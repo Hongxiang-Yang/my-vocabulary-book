@@ -88,11 +88,14 @@ export async function postGasAction(apiUrl, payload, options = {}) {
   const token = options.token || '';
   const body = token ? { ...payload, token } : payload;
 
+  const json = JSON.stringify(body);
   const response = await fetchImpl(apiUrl, {
     method: 'POST',
     headers: { 'Content-Type': 'text/plain;charset=utf-8' },
     redirect: 'follow',
-    body: JSON.stringify(body),
+    body: json,
+    // Keep small review batches alive when the PWA goes into the background.
+    ...(options.keepalive && new TextEncoder().encode(json).length < 60000 ? { keepalive: true } : {}),
   });
 
   if (!response.ok) {

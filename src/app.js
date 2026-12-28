@@ -1,9 +1,11 @@
 import {
   DAILY_LIMIT_DEFAULT,
+  META_JSON_SOFT_LIMIT_CHARS,
   SCHEMA_VERSION,
   STUDY_ROLLOVER_HOUR,
   STUDY_TIMEZONE,
   createActionId,
+  parseMetaJson,
   serializeMetaWithCap,
 } from './schema.js';
 import {
@@ -21,6 +23,7 @@ import {
   ratingFromSwipe,
 } from './srs.js';
 import { tokenizeContextSentence, lemmatizeWord } from './parser.js';
+import { planFor, rebaseTodayAction, syncToday, todaysLogs } from './today.js';
 import { cardMeaning, sortLibrary, todayRecap } from './cards.js';
 import { bindDoubleTap, bindSentenceWordLookup } from './word-gestures.js';
 import { createReviewSound } from './sound.js';
@@ -102,6 +105,7 @@ const state = {
   aiBatchSize: AI_BULK_BATCH_SIZE,
   isOnline: navigator.onLine,
   isSyncing: false,
+  refreshing: false,
   pwaStatus: '未启用',
   bannerMessage: '',
   bannerTone: 'warn',
@@ -300,7 +304,10 @@ function bindEvents() {
     }, true);
   }
   document.addEventListener('visibilitychange', () => {
-    if (document.hidden) reviewSound.suspend();
+    if (document.hidden) {
+      reviewSound.suspend();
+      if (state.pendingActions.length) void flushQueue();
+    }
   });
   els.soundBtn.addEventListener('click', () => toggleSound(!state.soundEnabled));
   els.soundPreview.addEventListener('click', () => {
@@ -318,6 +325,7 @@ function bindEvents() {
     localStorage.setItem(KEYS.DAILY_LIMIT, String(state.dailyLimit));
     if (state.snapshot) {
       state.snapshot.dailyLimit = state.dailyLimit;
+      publishPlan();
       persistState();
     }
     render();
@@ -453,7 +461,17 @@ function bindEvents() {
     if (!state.recap && state.isFlipped && (e.key === '1' || e.key === '2' || e.key === '3')) { e.preventDefault(); gradeCurrent(Number(e.key)); }
   });
 
-  window.addEventListener('online', () => { state.isOnline = true; renderSyncUI(); if (!FIXTURE_MODE) void flushQueue(); });
+  window.addEventListener('online', () => {
+    state.isOnline = true;
+    renderSyncUI();
+    if (!FIXTURE_MODE) void refreshFromSource(true);
+  });
+  document.addEventListener('visibilitychange', () => {
+    if (!document.hidden && !FIXTURE_MODE) void refreshFromSource(true);
+  });
+  window.addEventListener('pageshow', e => {
+    if (e.persisted && !FIXTURE_MODE) void refreshFromSource(true);
+  });
   window.addEventListener('offline', () => { state.isOnline = false; renderSyncUI(); });
 }
 
@@ -566,7 +584,7 @@ function registerServiceWorker() {
   if (location.protocol !== 'https:' && !isLocal) { state.pwaStatus = '需 HTTPS 才可启用离线缓存'; return; }
   navigator.serviceWorker.register('./sw.js', { scope: './' })
     .then(reg => {
-      state.pwaStatus = reg.active ? '离线缓存已就绪（hv-shell-v13）' : '离线缓存安装中…';
+      state.pwaStatus = reg.active ? '离线缓存已就绪（hv-shell-v14）' : '离线缓存安装中…';
       if (reg.waiting) state.pwaStatus = '检测到新版本，刷新页面生效';
       renderMe();
     })
@@ -574,18 +592,40 @@ function registerServiceWorker() {
 }
 
 async function bootstrap() {
-  const cachedRecords = readJson(KEYS.RECORDS, []);
-  const cachedSnapshot = readJson(KEYS.SNAPSHOT, null);
-  if (cachedRecords.length) {
-    state.records = cachedRecords;
-    state.snapshot = buildTodaySnapshot(state.records, cachedSnapshot, {
-      dailyLimit: state.dailyLimit, timeZone: STUDY_TIMEZONE, rolloverHour: STUDY_ROLLOVER_HOUR,
-    });
-    persistState();
+  state.records = readJson(KEYS.RECORDS, []);
+  state.snapshot = readJson(KEYS.SNAPSHOT, null);
+  // Never present a stale second session while an online list is loading.
+  if (state.records.length && (FIXTURE_MODE || !state.isOnline)) {
+    state.snapshot = FIXTURE_MODE
+      ? buildTodaySnapshot(state.records, state.snapshot, { dailyLimit: state.dailyLimit })
+      : syncToday(state.records, state.snapshot, null, { dailyLimit: state.dailyLimit });
     state.view = state.snapshot.wordIds.length ? 'today' : 'empty';
     render();
+    if (!state.isOnline) return;
   }
-  await refreshFromSource(cachedRecords.length > 0);
+  await refreshFromSource(false);
+}
+
+function applyToday(serverRows) {
+  const previous = state.view === 'review' ? currentWordRecord()?.id : null;
+  const before = state.snapshot?.dayKey;
+  state.snapshot = syncToday(state.records, state.snapshot, serverRows, { dailyLimit: state.dailyLimit });
+  if (state.snapshot.plan && state.dailyLimit !== state.snapshot.dailyLimit) {
+    state.dailyLimit = state.snapshot.dailyLimit;
+    localStorage.setItem(KEYS.DAILY_LIMIT, String(state.dailyLimit));
+  }
+  const newDay = before && before !== state.snapshot.dayKey;
+  if (newDay || (state.view === 'review' && previous !== currentWordRecord()?.id)) {
+    closeWordPopover();
+    resetSwipe();
+    state.isFlipped = state.isEditingContext = false;
+  }
+  if (newDay) state.recap = null;
+  if (state.tab === 'today' && (newDay || ['loading', 'today', 'empty'].includes(state.view)
+    || (state.view === 'complete' && remainingWordIds().length))) {
+    state.view = state.snapshot.wordIds.length ? 'today' : 'empty';
+  }
+  persistState();
 }
 
 async function refreshFromSource(silent) {
@@ -614,52 +654,61 @@ async function refreshFromSource(silent) {
     return;
   }
 
+  if (state.refreshing) return;
+  state.refreshing = true;
   try {
+    if (!state.isOnline) throw new Error('网络不可用');
     const serverRecords = await fetchRemoteRecords();
-    if (!state.records.length) {
-      const migrated = migrateRecords(serverRecords, {
-        dailyLimit: state.dailyLimit, timeZone: STUDY_TIMEZONE, rolloverHour: STUDY_ROLLOVER_HOUR,
-      });
-      state.records = migrated.records;
-      state.snapshot = migrated.todaySnapshot;
-    } else {
-      const reconciled = reconcileServerRecords(state.records, serverRecords, state.pendingActions, { dailyLimit: state.dailyLimit });
-      state.records = reconciled.records;
-      state.snapshot = buildTodaySnapshot(state.records, state.snapshot, {
-        dailyLimit: state.dailyLimit, timeZone: STUDY_TIMEZONE, rolloverHour: STUDY_ROLLOVER_HOUR,
-      });
-    }
-    persistState();
+    // GAS rows store V2 fields inside meta_json, including the review log.
+    // Normalize the entire batch before merging so legacy ordering is stable.
+    const deleted = new Set(state.pendingActions.filter(a => a.action === 'delete').map(a => a.id));
+    const normalized = migrateRecords(serverRecords, { dailyLimit: state.dailyLimit }).records
+      .filter(r => !deleted.has(r.id));
+    state.records = reconcileServerRecords(state.records, normalized, state.pendingActions).records;
+    // Rebase offline reviews before uploading, including a second device's
+    // already-graded card. Keep the same action_id for idempotent retries.
+    const byId = new Map(serverRecords.map(row => [String(row.id), row]));
+    state.pendingActions = state.pendingActions.map(action => {
+      const row = byId.get(action.id);
+      if (!row || action.action !== 'review' || !Number.isFinite(Date.parse(action.lastReviewedAt))) return action;
+      if (!todaysLogs(row, getStudyDayKey(action.lastReviewedAt)).length) return action;
+      return rebaseTodayAction(action, row) || action;
+    });
+    applyToday(serverRecords);
     setBanner('');
-    if (state.view === 'loading' || state.view === 'empty') state.view = state.snapshot.wordIds.length ? 'today' : 'empty';
     render();
     void enrichTodayContexts();
     void probeBackendV2();
   } catch (err) {
-    if (!silent || !state.records.length) {
-      setBanner(
-        state.records.length
-          ? `离线中，已加载本地缓存继续复习（待同步 ${state.pendingActions.length} 条）。`
-          : `暂时无法拉取词库：${err.message}`,
-        state.records.length ? 'warn' : 'error',
-      );
-      if (state.records.length && state.view === 'loading') state.view = state.snapshot?.wordIds?.length ? 'today' : 'empty';
-      render();
+    if (state.records.length) applyToday(null);
+    if (!silent || !state.records.length || state.view === 'loading') {
+      setBanner(state.records.length
+        ? `离线中，已加载本地缓存继续复习（待同步 ${state.pendingActions.length} 条）。`
+        : `暂时无法拉取词库：${err.message}`, state.records.length ? 'warn' : 'error');
     }
+    if (state.view === 'loading') state.view = 'empty';
+    render();
+  } finally {
+    state.refreshing = false;
   }
 }
 
 async function fetchRemoteRecords() {
+  const controller = new AbortController();
+  const deadline = setTimeout(() => controller.abort(), 10000);
+  let data;
   try {
-    const resp = await fetch(API_URL, { redirect: 'follow' });
+    const resp = await fetch(API_URL, { redirect: 'follow', cache: 'no-store', signal: controller.signal });
     if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
-    const data = await resp.json();
-    if (!data?.ok) throw new Error(data?.error || 'API error');
-    return data.records || [];
-  } catch {
-    const data = await loadJsonp(API_URL);
-    return data.records || [];
+    data = await resp.json();
+  } catch (error) {
+    if (controller.signal.aborted) throw error;
+    data = await loadJsonp(API_URL);
+  } finally {
+    clearTimeout(deadline);
   }
+  if (!data?.ok || !Array.isArray(data.records)) throw new Error('无法读取同步数据');
+  return data.records;
 }
 
 function loadJsonp(url) {
@@ -667,8 +716,11 @@ function loadJsonp(url) {
     const cb = `hvCb_${Date.now()}_${Math.random().toString(36).slice(2)}`;
     const script = document.createElement('script');
     const sep = url.includes('?') ? '&' : '?';
-    window[cb] = payload => { delete window[cb]; script.remove(); resolve(payload); };
-    script.onerror = () => { delete window[cb]; script.remove(); reject(new Error('JSONP load failed')); };
+    const cleanup = () => { clearTimeout(timer); delete window[cb]; script.remove(); };
+    const failed = () => { cleanup(); reject(new Error('JSONP load failed')); };
+    const timer = setTimeout(failed, 8000);
+    window[cb] = payload => { cleanup(); resolve(payload); };
+    script.onerror = failed;
     script.src = `${url}${sep}callback=${cb}`;
     document.body.appendChild(script);
   });
@@ -1581,13 +1633,31 @@ function handleSheetDelete() {
 }
 
 /* ==================== SHARED HELPERS ==================== */
+// Publish a roster when a session starts or the user explicitly changes it.
+// Use a metadata-only patch on a member of the list, never a synthetic word.
+function publishPlan() {
+  if (FIXTURE_MODE || !state.snapshot?.wordIds.length) return;
+  const anchor = state.records.find(r => r.id === state.snapshot.wordIds.at(-1));
+  if (!anchor) return;
+  const plan = planFor(state.snapshot);
+  state.snapshot.plan = plan;
+  state.pendingActions = enqueuePendingAction(state.pendingActions, {
+    action_id: createActionId('plan'), action: 'patch_meta', id: anchor.id, word: anchor.word,
+    meta_json: JSON.stringify({ todayPlan: plan, metaRev: anchor.metaRev || 1 }),
+  });
+  persistState();
+  void flushQueue();
+}
+
 function queueMutation(actionId, action, rec) {
   if (FIXTURE_MODE) return;
   const payload = { action_id: actionId, action, id: rec.id, word: rec.word };
   if (action === 'review') {
     payload.status = rec.status;
     payload.lastReviewedAt = rec.lastReviewedAt;
-    payload.meta_json = rec.meta_json;
+    const meta = parseMetaJson(rec.meta_json);
+    const withPlan = JSON.stringify({ ...meta, todayPlan: state.snapshot.plan });
+    payload.meta_json = state.snapshot.plan && withPlan.length <= META_JSON_SOFT_LIMIT_CHARS ? withPlan : rec.meta_json;
   } else if (action === 'patch_meta') {
     payload.meta_json = rec.meta_json;
   } else if (action === 'upsert') {
@@ -1639,9 +1709,17 @@ function exitReview() {
   render();
 }
 
+function refreshIfDayChanged() {
+  if (FIXTURE_MODE || state.snapshot?.dayKey === getStudyDayKey()) return false;
+  void refreshFromSource(false);
+  return true;
+}
+
 function startSession(recap = null) {
+  if (refreshIfDayChanged()) return;
   state.recap = recap;
   if (!recap && !remainingWordIds().length) { state.view = 'complete'; render(); return; }
+  if (!recap && !state.snapshot.plan) publishPlan();
   closeWordPopover();
   state.tab = 'today';
   state.isFlipped = false;
@@ -1675,7 +1753,7 @@ function openInlineEditor(flipFirst) {
 }
 
 function gradeCurrent(rating, playTone = true) {
-  if (state.recap) return;
+  if (state.recap || refreshIfDayChanged()) return;
   const rec = currentWordRecord();
   if (state.view !== 'review' || !rec || !state.isFlipped || state.isGradingTransition) return;
   if (playTone) reviewSound.grade(rating);
@@ -1741,7 +1819,7 @@ function saveInlineContext() {
 }
 
 function addExtraBacklogWords(count) {
-  if (!state.snapshot) return;
+  if (!state.snapshot || refreshIfDayChanged()) return;
   const dayKey = getStudyDayKey(new Date(), { timeZone: STUDY_TIMEZONE, rolloverHour: STUDY_ROLLOVER_HOUR });
   const inSnapshot = new Set(state.snapshot.wordIds);
   const extras = state.records
@@ -1752,6 +1830,7 @@ function addExtraBacklogWords(count) {
   state.snapshot.wordIds.push(...extras.map(r => r.id));
   state.snapshot.extraAddedCount = Number(state.snapshot.extraAddedCount || 0) + extras.length;
   state.snapshot.backlogRemaining = Math.max(0, Number(state.snapshot.backlogRemaining || 0) - extras.length);
+  publishPlan();
   persistState();
   startSession();
 }
@@ -1763,14 +1842,31 @@ async function flushQueue() {
   }
   state.isSyncing = true;
   renderSyncUI();
-  const batch = state.pendingActions.slice(0, 10);
   try {
-    const res = await postGasAction(API_URL, { action: 'batch', items: batch });
-    if (res?.ok && Array.isArray(res.results)) {
-      const ackIds = res.results.filter(item => item?.ok || item?.duplicate).map(item => item.action_id).filter(Boolean);
+    // New grades may arrive during a slow GAS request. Drain them too.
+    const retried = new Set();
+    while (state.isOnline && state.pendingActions.length) {
+      const batch = state.pendingActions.slice(0, 10);
+      const res = await postGasAction(API_URL, { action: 'batch', items: batch }, { keepalive: true });
+      if (!res?.ok || !Array.isArray(res.results)) break;
+      const ackIds = res.results.filter(item => item?.ok || item?.duplicate).map(item => item.action_id);
       state.pendingActions = ackPendingActions(state.pendingActions, ackIds);
+      let retrying = false;
+      for (const result of res.results) {
+        if (!result?.conflict || !result.record || retried.has(result.action_id)) continue;
+        const index = state.pendingActions.findIndex(action => action.action_id === result.action_id);
+        if (index < 0) continue;
+        const retry = rebaseTodayAction(state.pendingActions[index], result.record);
+        if (!retry) continue;
+        retried.add(result.action_id);
+        state.pendingActions[index] = retry;
+        retrying = true;
+      }
       persistState();
+      if (!ackIds.length && !retrying) break;
     }
+    // A concurrent review may have won on the server while we were offline.
+    if (retried.size && !state.pendingActions.length) void refreshFromSource(true);
   } catch {
     // Retry on next online event
   } finally {
@@ -2023,7 +2119,7 @@ function renderComplete() {
   els.lapsedCount.textContent = String(lapsed);
   els.nextMeetingLabel.textContent = next ? next.label : '待定';
   els.completeSub.textContent = next
-    ? `下次见面：${next.label} ${next.count} 词（每日上限 ${state.dailyLimit} 词分摊）`
+    ? `下次见面：${next.label} ${next.count} 词（每日上限 ${state.snapshot?.dailyLimit || state.dailyLimit} 词分摊）`
     : '今日队列已清空。';
   els.completeExtraBtn.hidden = extraAvail === 0;
   els.completeExtraBtn.textContent = `再加 ${Math.min(5, extraAvail)} 个积压词`;

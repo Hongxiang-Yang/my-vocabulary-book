@@ -64,8 +64,11 @@ export function diffDaysBetweenKeys(fromKey, toKey) {
   return Math.round((t2 - t1) / MS_PER_DAY);
 }
 
+// A refresh can inspect every review log. Reuse the formatter for the
+// entire study timezone rather than constructing one per timestamp.
+const zonedFormatters = new Map();
 function getZonedParts(date, timeZone) {
-  const formatter = new Intl.DateTimeFormat('en-GB', {
+  const formatter = zonedFormatters.get(timeZone) || new Intl.DateTimeFormat('en-GB', {
     timeZone,
     year: 'numeric',
     month: '2-digit',
@@ -74,6 +77,7 @@ function getZonedParts(date, timeZone) {
     minute: '2-digit',
     hour12: false,
   });
+  zonedFormatters.set(timeZone, formatter);
   const map = {};
   for (const part of formatter.formatToParts(date)) {
     if (part.type !== 'literal') {
