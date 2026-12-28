@@ -486,10 +486,36 @@ test('frontend single-word resolveBestExample routes to fallback tier and fetchA
   assert.ok(!/AI\s*例句|AI\s*生成|Helium/i.test(html));
 
   const sw = readFileSync(resolve(ROOT, 'sw.js'), 'utf8');
-  assert.ok(sw.includes("SHELL_CACHE = 'hv-shell-v13'"));
+  assert.ok(sw.includes("SHELL_CACHE = 'hv-shell-v14'"));
 
   const appJs = readFileSync(resolve(ROOT, 'src/app.js'), 'utf8');
-  assert.ok(appJs.includes('hv-shell-v13'));
+  assert.ok(appJs.includes('hv-shell-v14'));
   assert.ok(appJs.includes('AI_BULK_BATCH_SIZE = 35'));
   assert.ok(appJs.includes('fetchAiExampleBatch'));
+});
+
+test('current GAS round-trips a shared roster without adding rows or changing the anchor schedule', () => {
+  const row = { id: 'term-1', word: 'sample', reviewCount: 0, status: 'learning',
+    meta_json: JSON.stringify({ schemaVersion: 2, metaRev: 2, interval: 3, due_at: '2026-12-27T12:00:00Z', review_log: [] }) };
+  const { sandbox } = loadGasSandbox({ sheetRows: [row] });
+  const todayPlan = { dayKey: '2026-12-28', wordIds: [row.id], dailyLimit: 10, extraAddedCount: 0, updatedAt: 1 };
+  const send = item => JSON.parse(sandbox.doPost({
+    postData: { contents: JSON.stringify({ action: 'batch', items: [item] }) },
+  })._text).results[0];
+  const anchor = send({ action: 'patch_meta', action_id: 'plan-a', id: row.id,
+    meta_json: JSON.stringify({ metaRev: 2, todayPlan }) });
+  assert.ok(anchor.ok);
+  assert.equal(anchor.record.reviewCount, 0);
+  assert.equal(JSON.parse(anchor.record.meta_json).interval, 3);
+  const log = { at: '2026-12-28T13:00:00Z', rating: 1 };
+  const grade = { action: 'review', action_id: 'grade-a', id: row.id, lastReviewedAt: log.at,
+    meta_json: JSON.stringify({ metaRev: 4, review_log: [log] }) };
+  assert.ok(send(grade).ok);
+  assert.ok(send(grade).duplicate);
+  const { records } = JSON.parse(sandbox.doGet({ parameter: {} })._text);
+  assert.equal(records.length, 1);
+  assert.equal(records[0].reviewCount, 1);
+  const saved = JSON.parse(records[0].meta_json);
+  assert.deepEqual(saved.todayPlan, todayPlan);
+  assert.deepEqual(saved.review_log, [log]);
 });
