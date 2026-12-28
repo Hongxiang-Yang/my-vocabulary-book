@@ -266,7 +266,7 @@ body.in-review .shell {
 .review-header { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
 .review-counter { font-size: 14px; font-weight: 700; }
 .review-hint { font-size: 12px; color: var(--muted); }
-.card-stage { position: relative; touch-action: pan-y; }
+.card-stage { position: relative; touch-action: pan-y pinch-zoom; }
 
 .flashcard {
   position: relative;
@@ -277,10 +277,14 @@ body.in-review .shell {
   gap: 14px;
   user-select: none;
   -webkit-user-select: none;
-  touch-action: pan-y;
+  touch-action: pan-y pinch-zoom;
   will-change: transform, opacity;
   transition: transform 200ms cubic-bezier(0.2, 0.8, 0.2, 1), opacity 180ms ease, box-shadow 180ms ease;
 }
+.flashcard.can-grade { touch-action: pan-down pinch-zoom; }
+.flashcard.can-grade.fits-screen { touch-action: pinch-zoom; }
+.flashcard.swiping-down { box-shadow: 0 12px 30px var(--warn-soft), inset 0 0 0 2px var(--warn); }
+.flashcard.exit-down { transform: translateY(95px); opacity: 0; }
 .flashcard.dragging { transition: none; cursor: grabbing; }
 .flashcard.swiping-left { box-shadow: 0 12px 30px rgba(166, 67, 67, 0.22); }
 .flashcard.swiping-right { box-shadow: 0 12px 30px rgba(49, 105, 77, 0.22); }
@@ -291,6 +295,7 @@ body.in-review .shell {
   position: absolute; top: 16px; padding: 5px 11px; border-radius: 999px;
   font-size: 12px; font-weight: 750; opacity: 0; pointer-events: none; z-index: 4;
 }
+.swipe-pill.down { left: 50%; transform: translateX(-50%); background: var(--surface); color: var(--warn); border: 1px solid var(--warn); }
 .swipe-pill.left { right: 16px; background: var(--bad-soft); color: var(--bad); }
 .swipe-pill.right { left: 16px; background: var(--ok-soft); color: var(--ok); }
 
@@ -310,6 +315,7 @@ body.in-review .shell {
 .speak-btn { width: 38px; height: 38px; border-radius: 11px; }
 
 .card-front {
+  touch-action: manipulation;
   flex: 1; display: flex; flex-direction: column; justify-content: center;
   gap: 20px; padding: 16px 0 22px; cursor: pointer; border-radius: 12px;
   position: relative;
@@ -600,6 +606,7 @@ body.in-review .shell {
   height: 36px; padding: 0 10px; border-radius: 9px;
   border: 1px solid var(--line); background: var(--surface-soft); font-size: 13px;
 }
+.sound-controls { display: flex; flex: none; align-items: center; gap: 12px; }
 .toggle-switch { width: 20px; height: 20px; accent-color: var(--accent); }
 .me-quiet-line { margin: 0; padding: 0 4px; font-size: 12px; line-height: 1.5; color: var(--muted); }
 
@@ -660,5 +667,5 @@ body.in-review .shell {
 
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { animation-duration: 1ms !important; transition-duration: 1ms !important; }
-  .flashcard.exit-left, .flashcard.exit-right { transform: none; }
+  .flashcard.exit-left, .flashcard.exit-right, .flashcard.exit-down { transform: none; }
 }

@@ -22,7 +22,7 @@ import {
 } from './srs.js';
 import { tokenizeContextSentence, lemmatizeWord } from './parser.js';
 import { cardMeaning, sortLibrary, todayRecap } from './cards.js';
-import { bindSentenceWordLookup } from './word-gestures.js';
+import { bindDoubleTap, bindSentenceWordLookup } from './word-gestures.js';
 import { createReviewSound } from './sound.js';
 import { migrateRecords } from './migrate.js';
 import {
@@ -107,7 +107,7 @@ const state = {
   bannerTone: 'warn',
 };
 
-const swipeState = { active: false, pointerId: null, startX: 0, startY: 0, dx: 0, lockedHorizontal: false };
+const swipeState = { active: false, pointerId: null, startX: 0, startY: 0, axis: null, allowDown: false };
 const $ = id => document.getElementById(id);
 
 const els = {
@@ -146,6 +146,7 @@ const els = {
   flashcard: $('flashcard'),
   swipeLeftHint: $('swipeLeftHint'),
   swipeRightHint: $('swipeRightHint'),
+  swipeDownHint: $('swipeDownHint'),
   contextBadge: $('contextBadge'),
   quickAddContextBtn: $('quickAddContextBtn'),
   flagBadge: $('flagBadge'),
@@ -237,6 +238,7 @@ const els = {
   dailyLimitSelect: $('dailyLimitSelect'),
   themeSelect: $('themeSelect'),
   soundCheckbox: $('soundCheckbox'),
+  soundPreview: $('soundPreview'),
   meSyncDetail: $('meSyncDetail'),
   meCoverageText: $('meCoverageText'),
   meRefreshBtn: $('meRefreshBtn'),
@@ -260,6 +262,10 @@ const wordGestures = bindSentenceWordLookup(els.flashcard, wordEl => {
   if (!rec?.context_sentence) return;
   resetSwipe();
   void openWordPopover(wordEl.dataset.word, wordEl, rec.context_sentence, rec.source_ref || '');
+});
+
+const resetDoubleTap = bindDoubleTap(els.cardFront, () => {
+  if (state.view === 'review' && !wordGestures.suppressNextFlip()) flipCard();
 });
 
 const reviewSound = createReviewSound({
@@ -289,11 +295,18 @@ function bindEvents() {
   // Start Web Audio inside the gesture, before swipe animation or network work.
   for (const event of ['pointerup', 'touchend', 'click', 'keydown']) {
     document.addEventListener(event, e => {
-      if (state.view !== 'review' || e.target.closest?.('#cardSpeakBtn, #soundBtn, [data-rating]')) return;
+      if (!e.isTrusted || e.target.closest?.('#soundBtn, #soundCheckbox')) return;
       reviewSound.unlock();
     }, true);
   }
+  document.addEventListener('visibilitychange', () => {
+    if (document.hidden) reviewSound.suspend();
+  });
   els.soundBtn.addEventListener('click', () => toggleSound(!state.soundEnabled));
+  els.soundPreview.addEventListener('click', () => {
+    reviewSound.grade(RATING.HARD);
+    void reviewSound.speak('hello');
+  });
   els.soundCheckbox.addEventListener('change', () => toggleSound(els.soundCheckbox.checked));
   els.themeSelect.addEventListener('change', () => {
     state.theme = els.themeSelect.value;
@@ -378,10 +391,6 @@ function bindEvents() {
   els.sheetDeleteBtn.addEventListener('click', () => handleSheetDelete());
 
   // Review Card
-  els.cardFront.addEventListener('click', () => {
-    if (wordGestures.suppressNextFlip()) return;
-    flipCard();
-  });
   els.cardFront.addEventListener('keydown', e => {
     if (e.key === ' ' || e.key === 'Enter') { e.preventDefault(); flipCard(); }
   });
@@ -390,6 +399,7 @@ function bindEvents() {
     if (state.isEditingContext) {
       state.isEditingContext = false;
       els.editContextForm.hidden = true;
+      updateSwipeMode();
     } else {
       openInlineEditor(false);
     }
@@ -397,6 +407,7 @@ function bindEvents() {
   els.cancelContextBtn.addEventListener('click', () => {
     state.isEditingContext = false;
     els.editContextForm.hidden = true;
+    updateSwipeMode();
   });
   els.editContextForm.addEventListener('submit', e => { e.preventDefault(); saveInlineContext(); });
   els.gradeRow.querySelectorAll('[data-rating]').forEach(btn => {
@@ -446,10 +457,24 @@ function bindEvents() {
   window.addEventListener('offline', () => { state.isOnline = false; renderSyncUI(); });
 }
 
+function updateSwipeMode() {
+  const enabled = state.view === 'review' && state.isFlipped && !state.recap
+    && !state.isEditingContext && window.scrollY <= 0 && !els.fullDetailBox.open;
+  els.flashcard.classList.toggle('can-grade', enabled);
+  // On compact cards Safari can reserve both axes for grading without
+  // preventing users from scrolling a long definition or pinching to zoom.
+  els.flashcard.classList.toggle('fits-screen', enabled &&
+    document.documentElement.scrollHeight <= window.innerHeight + 1);
+}
+
 function bindSwipeGestures() {
   const card = els.flashcard;
   const threshold = 88;
+  window.addEventListener('scroll', updateSwipeMode, { passive: true });
+  window.addEventListener('resize', updateSwipeMode);
+  els.fullDetailBox.addEventListener('toggle', updateSwipeMode);
   card.addEventListener('pointerdown', e => {
+    if (!e.isPrimary || e.button !== 0) { resetSwipe(); return; }
     if (state.recap || state.view !== 'review' || !state.isFlipped || state.isEditingContext || state.isGradingTransition) return;
     if (!els.wordPopover.hidden) return;
     if (e.target.closest('button, input, textarea, summary, pre')) return;
@@ -457,70 +482,82 @@ function bindSwipeGestures() {
     swipeState.pointerId = e.pointerId;
     swipeState.startX = e.clientX;
     swipeState.startY = e.clientY;
-    swipeState.dx = 0;
-    swipeState.lockedHorizontal = false;
+    swipeState.axis = null;
+    swipeState.allowDown = window.scrollY <= 0 && !els.fullDetailBox.open;
   });
+
+  // Safari does not consistently support directional touch-action. Cancel
+  // native panning only for a downward grade at the top of the page.
+  card.addEventListener('touchmove', e => {
+    if (!swipeState.active || !swipeState.allowDown || e.touches.length !== 1 || !e.cancelable) return;
+    const touch = e.touches[0];
+    const dx = touch.clientX - swipeState.startX;
+    const dy = touch.clientY - swipeState.startY;
+    if (dy > Math.abs(dx) * 1.25) e.preventDefault();
+  }, { passive: false });
+
   card.addEventListener('pointermove', e => {
     if (!swipeState.active || e.pointerId !== swipeState.pointerId) return;
     const dx = e.clientX - swipeState.startX;
     const dy = e.clientY - swipeState.startY;
-    if (!swipeState.lockedHorizontal) {
-      if (Math.abs(dy) > 12 && Math.abs(dy) > Math.abs(dx)) { resetSwipe(); return; }
-      if (Math.abs(dx) > 10 && Math.abs(dx) > Math.abs(dy)) {
-        swipeState.lockedHorizontal = true;
-        card.classList.add('dragging');
-        card.setPointerCapture?.(e.pointerId);
-      } else {
-        return;
-      }
+    if (!swipeState.axis) {
+      if (Math.hypot(dx, dy) <= 10) return;
+      if (Math.abs(dx) > Math.abs(dy) * 1.25) swipeState.axis = 'x';
+      else if (swipeState.allowDown && dy > Math.abs(dx) * 1.25) swipeState.axis = 'y';
+      else { resetSwipe(); return; }
+      card.classList.add('dragging');
+      card.setPointerCapture?.(e.pointerId);
     }
-    swipeState.dx = dx;
+    const down = swipeState.axis === 'y';
+    const distance = down ? Math.max(0, dy) : dx;
     const reduced = window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
-    const rot = reduced ? 0 : Math.max(-9, Math.min(9, dx / 22));
-    card.style.transform = reduced ? '' : `translateX(${dx}px) rotate(${rot}deg)`;
-    const ratio = Math.min(1, Math.abs(dx) / threshold);
-    els.swipeLeftHint.style.opacity = dx < -12 ? String(ratio) : '0';
-    els.swipeRightHint.style.opacity = dx > 12 ? String(ratio) : '0';
-    card.classList.toggle('swiping-left', dx < -24);
-    card.classList.toggle('swiping-right', dx > 24);
+    const rot = Math.max(-9, Math.min(9, dx / 22));
+    card.style.transform = reduced ? '' : down ? `translateY(${distance}px)` : `translateX(${dx}px) rotate(${rot}deg)`;
+    const ratio = String(Math.min(1, Math.abs(distance) / threshold));
+    els.swipeLeftHint.style.opacity = !down && dx < -12 ? ratio : '0';
+    els.swipeRightHint.style.opacity = !down && dx > 12 ? ratio : '0';
+    els.swipeDownHint.style.opacity = down && dy > 12 ? ratio : '0';
+    card.classList.toggle('swiping-left', !down && dx < -24);
+    card.classList.toggle('swiping-right', !down && dx > 24);
+    card.classList.toggle('swiping-down', down && dy > 24);
   });
-  const endHandler = e => {
+  card.addEventListener('pointerup', e => {
     if (!swipeState.active || e.pointerId !== swipeState.pointerId) return;
-    const rating = swipeState.lockedHorizontal ? ratingFromSwipe(swipeState.dx, threshold) : null;
-    if (rating !== null) animateSwipeOutAndGrade(rating);
-    else resetSwipe();
-  };
-  card.addEventListener('pointerup', endHandler);
+    const rating = ratingFromSwipe(e.clientX - swipeState.startX, threshold, e.clientY - swipeState.startY);
+    const axis = rating === RATING.HARD ? 'y' : 'x';
+    if (rating === null || swipeState.axis !== axis) { resetSwipe(); return; }
+    animateSwipeOutAndGrade(rating);
+  });
   card.addEventListener('pointercancel', resetSwipe);
+  window.addEventListener('blur', resetSwipe);
 }
 
 function animateSwipeOutAndGrade(rating) {
   const reduced = window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
-  swipeState.active = false;
-  swipeState.lockedHorizontal = false;
-  els.flashcard.classList.remove('dragging', 'swiping-left', 'swiping-right');
-  els.swipeLeftHint.style.opacity = '0';
-  els.swipeRightHint.style.opacity = '0';
-  if (reduced) { els.flashcard.style.transform = ''; gradeCurrent(rating); return; }
+  resetSwipe();
+  if (reduced) { gradeCurrent(rating); return; }
+  // Keep audio inside the actual user gesture even with the exit animation.
+  reviewSound.grade(rating);
+  const rec = currentWordRecord();
   state.isGradingTransition = true;
-  els.flashcard.style.transform = '';
-  els.flashcard.classList.add(rating === RATING.AGAIN ? 'exit-left' : 'exit-right');
+  const exit = rating === RATING.AGAIN ? 'exit-left' : rating === RATING.HARD ? 'exit-down' : 'exit-right';
+  els.flashcard.classList.add(exit);
   window.setTimeout(() => {
-    els.flashcard.classList.remove('exit-left', 'exit-right');
+    els.flashcard.classList.remove(exit);
     state.isGradingTransition = false;
-    gradeCurrent(rating);
+    if (currentWordRecord()?.id === rec?.id) gradeCurrent(rating, false);
   }, 170);
 }
 
 function resetSwipe() {
   swipeState.active = false;
   swipeState.pointerId = null;
-  swipeState.dx = 0;
-  swipeState.lockedHorizontal = false;
-  els.flashcard.classList.remove('dragging', 'swiping-left', 'swiping-right');
+  swipeState.axis = null;
+  els.flashcard.classList.remove('dragging', 'swiping-left', 'swiping-right', 'swiping-down');
   els.flashcard.style.transform = '';
   els.swipeLeftHint.style.opacity = '0';
   els.swipeRightHint.style.opacity = '0';
+  els.swipeDownHint.style.opacity = '0';
 }
 
 function registerServiceWorker() {
@@ -529,7 +566,7 @@ function registerServiceWorker() {
   if (location.protocol !== 'https:' && !isLocal) { state.pwaStatus = '需 HTTPS 才可启用离线缓存'; return; }
   navigator.serviceWorker.register('./sw.js', { scope: './' })
     .then(reg => {
-      state.pwaStatus = reg.active ? '离线缓存已就绪（hv-shell-v12）' : '离线缓存安装中…';
+      state.pwaStatus = reg.active ? '离线缓存已就绪（hv-shell-v13）' : '离线缓存安装中…';
       if (reg.waiting) state.pwaStatus = '检测到新版本，刷新页面生效';
       renderMe();
     })
@@ -1637,11 +1674,11 @@ function openInlineEditor(flipFirst) {
   els.editSentenceInput.focus();
 }
 
-function gradeCurrent(rating) {
+function gradeCurrent(rating, playTone = true) {
   if (state.recap) return;
   const rec = currentWordRecord();
   if (state.view !== 'review' || !rec || !state.isFlipped || state.isGradingTransition) return;
-  reviewSound.grade(rating);
+  if (playTone) reviewSound.grade(rating);
   closeWordPopover();
   const now = new Date();
   const next = computeNextSrs(rec, rating, now, { timeZone: STUDY_TIMEZONE, rolloverHour: STUDY_ROLLOVER_HOUR });
@@ -1873,7 +1910,7 @@ function renderReviewCard() {
   const hasSentence = Boolean(rec.context_sentence && rec.context_sentence.trim());
 
   els.backTodayBtn.textContent = recap ? '← 小结' : '← Today';
-  els.reviewMetaHint.textContent = recap ? '回顾 · 不评分' : '左忘 · 右记';
+  els.reviewMetaHint.textContent = recap ? '回顾 · 不评分' : '左忘 · 下模糊 · 右记';
   els.recapNav.hidden = !recap;
   if (recap) {
     els.recapPrev.disabled = recap.index === 0;
@@ -1911,6 +1948,7 @@ function renderReviewCard() {
 
   if (!state.isFlipped) {
     els.frontWord.textContent = rec.word;
+    updateSwipeMode();
     void reviewSound.show(rec);
     if (hasSentence) {
       els.frontContextWrap.hidden = false;
@@ -1961,12 +1999,14 @@ function renderReviewCard() {
   els.fullDetailBox.open = false;
   els.fullTranslation.textContent = rec.translation || '无详细释义记录。';
 
+  updateSwipeMode();
   if (recap) return;
   const previews = previewIntervals(rec, new Date(), { timeZone: STUDY_TIMEZONE, rolloverHour: STUDY_ROLLOVER_HOUR });
   els.intAgain.textContent = previews[RATING.AGAIN];
   els.intHard.textContent = previews[RATING.HARD];
   els.intGood.textContent = previews[RATING.GOOD];
   els.swipeLeftHint.textContent = `忘了 · ${previews[RATING.AGAIN]}`;
+  els.swipeDownHint.textContent = `模糊 · ${previews[RATING.HARD]}`;
   els.swipeRightHint.textContent = `记得 · ${previews[RATING.GOOD]}`;
 }
 
@@ -2174,6 +2214,7 @@ function addWordFromPopover() {
 }
 
 function closeWordPopover() {
+  resetDoubleTap();
   wordGestures.cancel();
   state.popoverSeq += 1;
   state.popoverWord = '';
@@ -2197,6 +2238,7 @@ function toggleSound(enabled) {
 function updateSoundUI() {
   els.soundBtn.setAttribute('aria-pressed', String(state.soundEnabled));
   els.soundCheckbox.checked = state.soundEnabled;
+  els.soundPreview.disabled = !state.soundEnabled;
 }
 
 function applyTheme(theme) {
