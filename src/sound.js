@@ -56,6 +56,71 @@ export function createReviewSound({ enabled, getAudioUrl }, browser = window) {
   let revision = 0;
   let quietUntil = 0;
 
+  // Fetch the actual recordings, not just dictionary URLs. Keep a bounded
+  // window in memory so playback still uses the gesture-unlocked iOS player.
+  const clips = new Map();
+  let loading = 0;
+  let voicesWarmed = false;
+  let englishVoice;
+  function findLocalVoice() {
+    try {
+      const available = browser.speechSynthesis?.getVoices?.() || [];
+      const english = available.filter(v => v.localService && /^en[-_]/i.test(v.lang));
+      englishVoice = english.find(v => /^en[-_]US$/i.test(v.lang)) || english[0];
+    } catch { /* Default voice remains usable. */ }
+  }
+
+  async function loadClip(word, entry) {
+    loading++;
+    const controller = new AbortController();
+    entry.controller = controller;
+    const timeout = setTimeout(() => controller.abort(), 6000);
+    try {
+      const url = await getAudioUrl(word, controller.signal);
+      if (!url || controller.signal.aborted) return;
+      entry.remote = url;
+      const response = await browser.fetch(url, { signal: controller.signal, credentials: 'omit' });
+      if (!response.ok) return;
+      const data = await response.blob();
+      if (!controller.signal.aborted && data.size && data.size <= 1024 * 1024 && !data.type?.startsWith('text/')) {
+        entry.url = browser.URL.createObjectURL(data);
+      }
+    } catch {
+      // Pending, unavailable and CORS-blocked clips use warmed local speech.
+    } finally {
+      clearTimeout(timeout);
+      loading--;
+      fillQueue();
+    }
+  }
+
+  function fillQueue() {
+    for (const [word, entry] of clips) {
+      if (loading >= 3) break;
+      if (!entry.controller) void loadClip(word, entry);
+    }
+  }
+
+  function preload(words) {
+    const wanted = new Set(enabled ? words.slice(0, 40) : []);
+    for (const [word, entry] of clips) {
+      if (wanted.has(word)) continue;
+      entry.controller?.abort();
+      if (entry.url) browser.URL.revokeObjectURL(entry.url);
+      clips.delete(word);
+    }
+    if (!wanted.size) return;
+    if (!voicesWarmed) {
+      findLocalVoice();
+      browser.speechSynthesis?.addEventListener?.('voiceschanged', findLocalVoice);
+      voicesWarmed = true;
+    }
+    for (const word of wanted) {
+      if (!clips.has(word)) clips.set(word, {});
+    }
+    fillQueue();
+  }
+
   function stopWord() {
     revision++;
     retry = null;
@@ -71,7 +136,8 @@ export function createReviewSound({ enabled, getAudioUrl }, browser = window) {
   function synthesize(word, request) {
     if (!browser.speechSynthesis || !browser.SpeechSynthesisUtterance) return;
     const speech = new browser.SpeechSynthesisUtterance(word);
-    speech.lang = 'en-US';
+    speech.lang = englishVoice?.lang || 'en-US';
+    if (englishVoice) speech.voice = englishVoice;
     speech.rate = 0.94;
     speech.onerror = event => {
       if (request === revision && event.error === 'not-allowed') {
@@ -122,7 +188,11 @@ export function createReviewSound({ enabled, getAudioUrl }, browser = window) {
     const request = revision;
     let url;
     try {
-      const result = getAudioUrl(word);
+      const cached = clips.get(word);
+      // Never wait for a pending download on card entry. If speech is
+      // unavailable, ordinary media playback remains the last resort.
+      const result = cached && (cached.url || browser.speechSynthesis)
+        ? cached.url || '' : cached?.remote || getAudioUrl(word);
       // Cached audio can start synchronously inside a trusted click.
       url = typeof result === 'string' ? result : await result;
     } catch { /* Use local speech when lookup fails. */ }
@@ -133,8 +203,12 @@ export function createReviewSound({ enabled, getAudioUrl }, browser = window) {
   }
 
   function primeMobileAudio() {
-    if (!ios || primed) return;
+    if (primed) return;
     primed = true;
+    if (!ios) {
+      if (voicesWarmed && !utterance) primeSpeech();
+      return;
+    }
     try {
       if (nav.audioSession) nav.audioSession.type = 'playback';
     } catch { /* Older Safari versions have no writable audio session. */ }
@@ -150,10 +224,15 @@ export function createReviewSound({ enabled, getAudioUrl }, browser = window) {
         });
       }
     } catch { /* Keep speech and oscillator fallback available. */ }
+    primeSpeech();
+  }
+
+  function primeSpeech() {
     try {
       if (browser.speechSynthesis && browser.SpeechSynthesisUtterance) {
         const silent = new browser.SpeechSynthesisUtterance(' ');
-        silent.lang = 'en-US';
+        silent.lang = englishVoice?.lang || 'en-US';
+        if (englishVoice) silent.voice = englishVoice;
         silent.volume = 0;
         browser.speechSynthesis.resume?.();
         browser.speechSynthesis.speak(silent);
@@ -237,7 +316,7 @@ export function createReviewSound({ enabled, getAudioUrl }, browser = window) {
   }
 
   return {
-    unlock, speak, grade, leave, suspend,
+    unlock, speak, grade, leave, suspend, preload,
     show(record) {
       if (cardId === record.id) return;
       cardId = record.id;
@@ -247,6 +326,7 @@ export function createReviewSound({ enabled, getAudioUrl }, browser = window) {
       enabled = value;
       if (!enabled) {
         suspend();
+        preload([]);
       } else {
         unlock();
       }

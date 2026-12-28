@@ -97,6 +97,8 @@ const state = {
   theme: localStorage.getItem(KEYS.THEME) || 'system',
   backendV2Ready: false,
   backendAiEnabled: false,
+  translationSupported: false,
+  translating: false,
   aiQuotaRemaining: null,
   primaryQuotaRemaining: null,
   primaryDailyCap: null,
@@ -162,6 +164,7 @@ const els = {
   frontContext: $('frontContext'),
   backWord: $('backWord'),
   backPhoneticPos: $('backPhoneticPos'),
+  backContextTranslation: $('backContextTranslation'),
   backShortMeaning: $('backShortMeaning'),
   collocationsWrap: $('collocationsWrap'),
   collocationsList: $('collocationsList'),
@@ -220,6 +223,10 @@ const els = {
   backfillCard: $('backfillCard'),
   backfillTitle: $('backfillTitle'),
   backfillSub: $('backfillSub'),
+  translateRunBtn: $('translateRunBtn'),
+  translateCard: $('translateCard'),
+  translateTitle: $('translateTitle'),
+  translateSub: $('translateSub'),
   backfillRunBtn: $('backfillRunBtn'),
   libraryList: $('libraryList'),
   // Editor Sheet
@@ -229,6 +236,7 @@ const els = {
   sheetWordMeta: $('sheetWordMeta'),
   sheetForm: $('sheetForm'),
   sheetMeaningInput: $('sheetMeaningInput'),
+  sheetTranslationInput: $('sheetTranslationInput'),
   sheetSentenceInput: $('sheetSentenceInput'),
   sheetFetchExampleBtn: $('sheetFetchExampleBtn'),
   sheetCollocationsInput: $('sheetCollocationsInput'),
@@ -274,11 +282,11 @@ const resetDoubleTap = bindDoubleTap(els.cardFront, () => {
 
 const reviewSound = createReviewSound({
   enabled: state.soundEnabled,
-  getAudioUrl(word) {
+  getAudioUrl(word, signal) {
     const cached = state.contextCache[word.trim().toLowerCase()];
     if (cached?.audioUrl || !state.isOnline) return cached?.audioUrl || '';
     return fetchDictionaryContext(word, {
-      cache: state.contextCache, pronunciationOnly: true, timeoutMs: 1800,
+      cache: state.contextCache, pronunciationOnly: true, signal, timeoutMs: 1800,
     }).then(result => result.audioUrl);
   },
 });
@@ -386,6 +394,14 @@ function bindEvents() {
       renderLibrary();
     });
   });
+  els.translateRunBtn.addEventListener('click', () => void translateMissing());
+  els.sheetSentenceInput.addEventListener('input', () => {
+    const input = els.sheetTranslationInput;
+    if (input.dataset.sentence !== els.sheetSentenceInput.value.trim()) {
+      input.value = '';
+      input.dataset.sentence = els.sheetSentenceInput.value.trim();
+    }
+  });
   els.backfillRunBtn.addEventListener('click', () => void runBatchBackfill());
 
   // Word Editor Sheet
@@ -462,6 +478,7 @@ function bindEvents() {
   });
 
   window.addEventListener('online', () => {
+    reviewSound.preload([]);
     state.isOnline = true;
     renderSyncUI();
     if (!FIXTURE_MODE) void refreshFromSource(true);
@@ -584,7 +601,7 @@ function registerServiceWorker() {
   if (location.protocol !== 'https:' && !isLocal) { state.pwaStatus = '需 HTTPS 才可启用离线缓存'; return; }
   navigator.serviceWorker.register('./sw.js', { scope: './' })
     .then(reg => {
-      state.pwaStatus = reg.active ? '离线缓存已就绪（hv-shell-v14）' : '离线缓存安装中…';
+      state.pwaStatus = reg.active ? '离线缓存已就绪（hv-shell-v15）' : '离线缓存安装中…';
       if (reg.waiting) state.pwaStatus = '检测到新版本，刷新页面生效';
       renderMe();
     })
@@ -730,6 +747,7 @@ async function probeBackendV2() {
   try {
     const res = await postGasAction(API_URL, { action: 'ping' });
     state.backendV2Ready = Boolean(res?.ok && res?.pong && Number(res?.schemaVersion) >= SCHEMA_VERSION);
+    state.translationSupported = res?.contextTranslation === true;
     state.backendAiEnabled = Boolean(state.backendV2Ready && res?.aiEnabled);
     state.primaryQuotaRemaining = res?.primaryQuotaRemaining !== undefined && res?.primaryQuotaRemaining !== null
       ? Number(res.primaryQuotaRemaining)
@@ -750,6 +768,7 @@ async function probeBackendV2() {
     state.fallbackDailyCap = null;
   }
   renderSyncUI();
+  if (state.view === 'library') renderLibrary();
   if (state.backendV2Ready && state.pendingActions.length) void flushQueue();
 }
 
@@ -763,6 +782,7 @@ async function enrichTodayContexts() {
     const info = await fetchDictionaryContext(rec.word, { cache: state.contextCache });
     if (info.source === 'error') continue;
     if (info.example && !rec.context_sentence) {
+      rec.context_translation = '';
       rec.context_sentence = info.example;
       rec.context_source = 'dictionary';
       rec.meta_json = serializeMetaWithCap(extractMetaSlice(rec)).json;
@@ -873,6 +893,7 @@ async function saveSelectedCaptureTokens() {
 
     if (existing) {
       // Upgrade existing record with real user original sentence & source!
+      if (existing.context_sentence !== tok.sentence) existing.context_translation = '';
       existing.context_sentence = tok.sentence;
       existing.context_source = 'user';
       if (sourceRef) existing.source_ref = sourceRef;
@@ -975,6 +996,7 @@ async function fillManualExample() {
     state.manualMeta = {
       ...state.manualMeta,
       example: ctx.example,
+      context_translation: ctx.context_translation || '',
       context_source: ctx.context_source,
       phonetic: ctx.phonetic || state.manualMeta?.phonetic || '',
     };
@@ -1007,6 +1029,7 @@ function saveManualEntry() {
   const ctxSource = sentence
     ? ((dsSource === 'dictionary' || dsSource === 'ai') && sentence === state.manualMeta?.example ? dsSource : 'user')
     : 'placeholder';
+  const translation = ctxSource === 'ai' ? state.manualMeta?.context_translation || '' : '';
   const actionId = createActionId('man');
   let targetRec = existing;
 
@@ -1016,6 +1039,7 @@ function saveManualEntry() {
     if (sentence) {
       // Never downgrade an existing user original sentence with an automated sentence.
       if (!(existing.context_source === 'user' && existing.context_sentence && ctxSource !== 'user')) {
+        if (existing.context_sentence !== sentence || translation) existing.context_translation = translation;
         existing.context_sentence = sentence;
         existing.context_source = ctxSource;
       }
@@ -1037,6 +1061,7 @@ function saveManualEntry() {
       service: state.manualMeta?.service || 'Manual entry',
       context_sentence: sentence,
       context_source: ctxSource,
+      context_translation: translation,
       source_ref: sourceRef,
       todayKey,
       nowIso,
@@ -1107,6 +1132,7 @@ function applyResolvedExampleToRecord(rec, res, options = {}) {
   if (serverRecord && serverRecord.meta_json) {
     try {
       const serverMeta = JSON.parse(serverRecord.meta_json);
+      rec.context_translation = serverMeta.context_translation || '';
       rec.context_sentence = serverMeta.context_sentence || res.example;
       rec.context_source = serverMeta.context_source || res.context_source;
       if (serverMeta.metaRev) rec.metaRev = Number(serverMeta.metaRev);
@@ -1119,6 +1145,7 @@ function applyResolvedExampleToRecord(rec, res, options = {}) {
     }
   }
   const actionId = createActionId('ctx');
+  rec.context_translation = res.context_translation || '';
   rec.context_sentence = res.example;
   rec.context_source = res.context_source;
   if (res.phonetic && !rec.phonetic) rec.phonetic = res.phonetic;
@@ -1147,6 +1174,7 @@ function buildNewUserRecord(opts) {
     pos: opts.pos || '',
     phonetic: opts.phonetic || '',
     collocations: [],
+    context_translation: opts.context_translation || '',
     context_sentence: opts.context_sentence || '',
     context_source: opts.context_source || 'placeholder',
     source_ref: opts.source_ref || '',
@@ -1204,6 +1232,7 @@ function renderLibrary() {
   const withCtx = state.records.length - missingRecords.length;
   const pct = state.records.length ? Math.round((withCtx / state.records.length) * 100) : 0;
 
+  renderTranslationAction();
   els.backfillCard.hidden = missingRecords.length === 0 && dictUpgradeRecords.length === 0 && !state.isBackfilling;
   if (!state.isBackfilling) {
     els.backfillTitle.textContent = `语境覆盖率 ${pct}%（${withCtx} / ${state.records.length}）`;
@@ -1214,7 +1243,7 @@ function renderLibrary() {
     } else {
       els.backfillSub.textContent = `还有 ${missingRecords.length} 个词缺语境句，补齐时自动回退词典，支持暂停续跑`;
     }
-    els.backfillRunBtn.disabled = false;
+    els.backfillRunBtn.disabled = state.translating;
     els.backfillRunBtn.textContent = '补齐例句';
   }
 
@@ -1229,7 +1258,7 @@ function renderLibrary() {
     );
     if (!matchFilter) return false;
     if (!state.libQuery) return true;
-    const hay = `${rec.word} ${rec.short_meaning} ${rec.translation} ${rec.context_sentence} ${rec.source_ref || ''} ${rec.note || ''}`.toLowerCase();
+    const hay = `${rec.context_translation || ''} ${rec.word} ${rec.short_meaning} ${rec.translation} ${rec.context_sentence} ${rec.source_ref || ''} ${rec.note || ''}`.toLowerCase();
     return hay.includes(state.libQuery);
   });
 
@@ -1308,6 +1337,7 @@ function applyBatchResultsToChunk(chunkRecords, results) {
     if (!item.sentence || rec.context_source === 'user' || rec.context_source === 'ai') continue;
     applyResolvedExampleToRecord(rec, {
       example: item.sentence,
+      context_translation: item.context_translation || '',
       context_source: 'ai',
       record: item.record || null,
     }, { queue: !FIXTURE_MODE });
@@ -1318,7 +1348,89 @@ function applyBatchResultsToChunk(chunkRecords, results) {
   return { addedCount, resolvedIds, remaining };
 }
 
+function needsTranslation(rec) {
+  return Boolean(rec?.context_sentence?.trim() && !rec.context_translation?.trim());
+}
+
+function renderTranslationAction() {
+  const count = state.records.filter(needsTranslation).length;
+  els.translateCard.hidden = !count && !state.translating;
+  if (state.translating) return;
+  els.translateTitle.textContent = `还有 ${count} 句待翻译`;
+  els.translateRunBtn.textContent = '补齐翻译';
+  els.translateRunBtn.disabled = state.isBackfilling || !canUseBackendAiNow() || !state.translationSupported;
+  els.translateSub.textContent = !state.isOnline ? '联网后可批量补齐'
+    : !state.backendV2Ready ? '等待连接后端'
+    : !state.translationSupported ? '请先更新并重新部署 Code.gs'
+    : !state.backendAiEnabled ? '请先启用后端 AI 服务'
+    : '仅翻译缺失的句子，保留英文原句和已有译文，可暂停';
+}
+
+async function translateMissing() {
+  if (state.translating) {
+    state.backfillPaused = true;
+    els.translateRunBtn.disabled = true;
+    els.translateRunBtn.textContent = '暂停中…';
+    return;
+  }
+  if (state.isBackfilling || !canUseBackendAiNow() || !state.translationSupported) return;
+  const targets = state.records.filter(needsTranslation).map(r => r.id);
+  state.translating = true;
+  state.backfillPaused = false;
+  els.backfillRunBtn.disabled = true;
+  els.translateRunBtn.textContent = '暂停';
+  els.translateTitle.textContent = '正在翻译语境句';
+  els.translateSub.textContent = `已补齐 0 / ${targets.length} 句`;
+  let added = 0;
+  let message = '翻译完成';
+  const size = state.aiBatchSize || AI_BULK_BATCH_SIZE;
+  try {
+    for (let i = 0; i < targets.length && !state.backfillPaused; i += size) {
+      const byId = new Map(state.records.map(r => [r.id, r]));
+      const items = targets.slice(i, i + size).map(id => byId.get(id)).filter(needsTranslation)
+        .map(({ id, word, context_sentence }) => ({ id, word, context_sentence }));
+      if (!items.length) continue;
+      if (!canUseBackendAiNow()) { message = '连接中断，可稍后续跑'; break; }
+      const result = await fetchAiExampleBatch(API_URL, items, {
+        translateOnly: true, save: true, modelTier: items.length >= AI_PRIMARY_MIN_BATCH ? 'auto' : 'fallback',
+      });
+      updateDualQuotaState(result);
+      for (const item of result.results) {
+        const rec = state.records.find(r => r.id === item.id);
+        if (!item.ok || !needsTranslation(rec)) continue;
+        const meta = parseMetaJson(item.record?.meta_json);
+        const sentence = meta.context_sentence || item.sentence;
+        const translation = meta.context_translation || item.context_translation;
+        if (!translation || sentence !== rec.context_sentence || !items.some(r => r.id === rec.id && r.context_sentence === sentence)) continue;
+        applyResolvedExampleToRecord(rec, {
+          example: sentence, context_source: rec.context_source, context_translation: translation, record: item.record,
+        });
+        if (state.editingWordId === rec.id && els.sheetSentenceInput.value.trim() === sentence && !els.sheetTranslationInput.value) {
+          els.sheetTranslationInput.value = translation;
+        }
+        added++;
+      }
+      persistState();
+      els.translateSub.textContent = `已补齐 ${added} / ${targets.length} 句`;
+      if (!result.ok) {
+        message = result.reason === 'quota_exceeded' ? '今日额度已用完，明天可继续' : '翻译中断，可稍后续跑';
+        break;
+      }
+      if (i + size < targets.length) {
+        await sleepRespectingPause(result.modelTier === 'primary' ? AI_PRIMARY_SPACING_MS : AI_FALLBACK_SPACING_MS);
+      }
+    }
+  } finally {
+    if (state.backfillPaused) message = '翻译已暂停';
+    else if (added < targets.length && message === '翻译完成') message = '部分句子未翻译，可重试';
+    state.translating = state.backfillPaused = false;
+    setBanner(`${message}，本次补齐 ${added} 句。`, 'warn');
+    render();
+  }
+}
+
 async function runBatchBackfill() {
+  if (state.translating) return;
   if (state.isBackfilling) {
     state.backfillPaused = true;
     els.backfillRunBtn.disabled = true;
@@ -1330,6 +1442,7 @@ async function runBatchBackfill() {
   if (!targets.length) return;
 
   state.isBackfilling = true;
+  renderTranslationAction();
   state.backfillPaused = false;
   els.backfillRunBtn.disabled = false;
   els.backfillRunBtn.textContent = '暂停';
@@ -1500,6 +1613,8 @@ function openEditorSheet(wordId) {
   ].filter(Boolean).join(' · ');
 
   els.sheetMeaningInput.value = rec.short_meaning || '';
+  els.sheetTranslationInput.value = rec.context_translation || '';
+  els.sheetTranslationInput.dataset.sentence = rec.context_sentence || '';
   els.sheetSentenceInput.value = rec.context_sentence || '';
   els.sheetSentenceInput.dataset.source = rec.context_source || 'placeholder';
   els.sheetSentenceInput.dataset.autoExample = '';
@@ -1531,9 +1646,13 @@ function saveEditorSheet() {
   const actionId = createActionId('edt');
 
   rec.short_meaning = els.sheetMeaningInput.value.trim();
+  rec.context_translation = sentence ? els.sheetTranslationInput.value.trim() : '';
   rec.context_sentence = sentence;
   if (!sentence) {
     rec.context_source = 'placeholder';
+  } else if (rec.context_source === 'user' && prevSentence) {
+    // Explicitly replacing a protected quote in the editor is a user edit.
+    rec.context_source = 'user';
   } else if ((dsSource === 'ai' || dsSource === 'dictionary') && sentence === autoExample) {
     rec.context_source = dsSource;
   } else if (sentence !== prevSentence) {
@@ -1560,6 +1679,7 @@ async function fetchExampleForSheet() {
     setInlineFeedback(els.sheetFeedback, '已有阅读原句，为避免覆盖请先清空后再获取例句。', 'warn');
     return;
   }
+  const before = [els.sheetSentenceInput.value, els.sheetTranslationInput.value];
   els.sheetFetchExampleBtn.disabled = true;
   const info = await resolveBestExample(rec.word, {
     id: rec.id,
@@ -1573,8 +1693,12 @@ async function fetchExampleForSheet() {
   });
   writeContextCache(state.contextCache);
   els.sheetFetchExampleBtn.disabled = false;
+  if (state.editingWordId !== rec.id || before[0] !== els.sheetSentenceInput.value
+      || before[1] !== els.sheetTranslationInput.value) return;
   if (info.aiQuotaRemaining !== null) state.aiQuotaRemaining = info.aiQuotaRemaining;
   if (info.example) {
+    els.sheetTranslationInput.value = info.context_translation || '';
+    els.sheetTranslationInput.dataset.sentence = info.example;
     els.sheetSentenceInput.value = info.example;
     els.sheetSentenceInput.dataset.source = info.context_source;
     els.sheetSentenceInput.dataset.autoExample = info.example;
@@ -1598,6 +1722,8 @@ async function relookupForSheet() {
 
   if (details.short_meaning) els.sheetMeaningInput.value = details.short_meaning;
   if (details.example && !els.sheetSentenceInput.value.trim()) {
+    els.sheetTranslationInput.value = '';
+    els.sheetTranslationInput.dataset.sentence = details.example;
     els.sheetSentenceInput.value = details.example;
     els.sheetSentenceInput.dataset.source = 'dictionary';
   }
@@ -1695,6 +1821,7 @@ function moveRecap(step) {
   if (recap.index + step >= recap.items.length) { exitReview(); return; }
   closeWordPopover();
   recap.index += step;
+  preloadTodayAudio();
   state.isFlipped = false;
   renderReviewCard();
   els.cardFront.focus({ preventScroll: true });
@@ -1801,6 +1928,7 @@ function saveInlineContext() {
   const note = els.editNoteInput.value.trim();
   const actionId = createActionId('ctx');
 
+  if (rec.context_sentence !== sentence) rec.context_translation = '';
   rec.context_sentence = sentence;
   rec.context_source = sentence ? 'user' : 'placeholder';
   rec.source_ref = sourceRef;
@@ -1924,7 +2052,16 @@ function availableBacklogCount() {
   return state.records.filter(r => !inSnapshot.has(r.id) && isDueOnDay(r, dayKey, { timeZone: STUDY_TIMEZONE, rolloverHour: STUDY_ROLLOVER_HOUR })).length;
 }
 
+function preloadTodayAudio() {
+  if (!state.soundEnabled || !state.snapshot) return;
+  const words = new Map(state.records.map(r => [r.id, r.word]));
+  const ids = state.recap ? state.recap.items.slice(state.recap.index).map(r => r.id)
+    : [...remainingWordIds(), ...state.snapshot.completedIds];
+  reviewSound.preload(ids.map(id => words.get(id)).filter(Boolean));
+}
+
 function render() {
+  if (state.view !== 'loading') preloadTodayAudio();
   const inReview = state.view === 'review';
   if (!inReview) reviewSound.leave();
   document.body.classList.toggle('in-review', inReview);
@@ -2034,6 +2171,9 @@ function renderReviewCard() {
   }
   els.flagBadge.hidden = rec.dataFlag !== 'needs_check';
 
+  const translated = state.isFlipped && hasSentence ? rec.context_translation || '' : '';
+  els.backContextTranslation.hidden = !translated;
+  els.backContextTranslation.textContent = translated;
   els.cardFront.hidden = state.isFlipped;
   els.cardBack.hidden = !state.isFlipped;
   const canGrade = state.isFlipped && !recap;
@@ -2327,6 +2467,7 @@ function closeWordPopover() {
 function toggleSound(enabled) {
   state.soundEnabled = Boolean(enabled);
   reviewSound.setEnabled(state.soundEnabled);
+  preloadTodayAudio();
   updateSoundUI();
   try { localStorage.setItem(KEYS.SOUND, String(state.soundEnabled)); } catch { /* Session only. */ }
 }
@@ -2359,6 +2500,7 @@ function extractMetaSlice(rec) {
     phonetic: rec.phonetic,
     collocations: rec.collocations,
     context_sentence: rec.context_sentence,
+    context_translation: rec.context_translation || '',
     context_source: rec.context_source,
     source_ref: rec.source_ref || '',
     note: rec.note,

@@ -240,3 +240,68 @@ test('iPad desktop mode falls back to local speech and oscillator when media pla
   await new Promise(resolve => setImmediate(resolve));
   assert.equal(tones.length, 1);
 });
+
+test('roster preload fetches actual audio once, warms voices and plays a local blob synchronously', async () => {
+  const lookups = [], downloads = [], revoked = [];
+  const { sound, browser, played } = setup(word => { lookups.push(word); return 'https://example.org/' + word; });
+  let warmed = 0;
+  browser.speechSynthesis.getVoices = () => { warmed++; };
+  browser.URL = { createObjectURL: blob => 'blob:' + blob.url, revokeObjectURL: url => revoked.push(url) };
+  browser.fetch = async url => {
+    downloads.push(url);
+    return { ok: true, blob: async () => ({ size: 256, url }) };
+  };
+  sound.preload(['one', 'two', 'two']);
+  sound.preload(['one', 'two']);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(lookups, ['one', 'two']);
+  assert.equal(warmed, 1);
+  assert.equal(downloads.length, 2);
+  browser.fetch = () => { throw new Error('now offline'); };
+  void sound.show(first);
+  assert.deepEqual(played, ['blob:https://example.org/one']);
+  sound.preload(['two']);
+  assert.deepEqual(revoked, [played[0]]);
+  void sound.show(second);
+  assert.equal(played[1], 'blob:https://example.org/two');
+  sound.setEnabled(false);
+  sound.preload(['three']);
+  assert.deepEqual(revoked, played);
+  assert.equal(lookups.length, 2);
+});
+
+test('pending downloads never block local speech or play late, and mute cancels the queue', async () => {
+  const { browser, sound, played, spoken } = setup();
+  const requests = [];
+  browser.fetch = (url, { signal }) => new Promise(resolve => {
+    requests.push({ url, signal, resolve });
+  });
+  sound.preload(['one', 'two', 'three', 'four']);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(requests.length, 3);
+  void sound.show(first);
+  assert.equal(spoken[0].text, 'one');
+  sound.setEnabled(false);
+  for (const { signal, resolve } of requests) {
+    assert.ok(signal.aborted);
+    resolve({ ok: false });
+  }
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(requests.length, 3);
+  assert.deepEqual(played, []);
+});
+
+test('a 404 recording uses a warmed local voice immediately, without retrying the dead URL', async () => {
+  const { browser, sound, spoken, played } = setup();
+  const voice = { lang: 'en-GB', localService: true };
+  browser.speechSynthesis.getVoices = () => [{ lang: 'en-US', localService: false }, voice];
+  browser.fetch = async () => ({ ok: false, status: 404 });
+  sound.preload(['one']);
+  await new Promise(resolve => setImmediate(resolve));
+  sound.unlock();
+  assert.equal(spoken[0].volume, 0);
+  void sound.show(first);
+  assert.equal(spoken[1].text, 'one');
+  assert.equal(spoken[1].voice, voice);
+  assert.deepEqual(played, []);
+});

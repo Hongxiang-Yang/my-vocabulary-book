@@ -90,7 +90,7 @@ export async function fetchDictionaryContext(word, options = {}) {
   const cache = options.cache || null;
   if (cache && Object.prototype.hasOwnProperty.call(cache, clean)) {
     const hit = cache[clean];
-    if (hit && (hit.example || hit.v === 3)) {
+    if (hit && (options.pronunciationOnly ? hit.audioUrl : hit.example || hit.v === 3)) {
       return hit;
     }
   }
@@ -449,6 +449,7 @@ export async function fetchAiExample(apiUrl, payload = {}, options = {}) {
       ok: Boolean(res.ok),
       word: res.word || word,
       sentence: String(res.sentence || '').trim(),
+      context_translation: String(res.context_translation || '').trim(),
       skipped: Boolean(res.skipped),
       duplicate: Boolean(res.duplicate),
       saved: Boolean(res.saved),
@@ -518,6 +519,7 @@ export async function fetchAiExampleBatch(apiUrl, items = [], options = {}) {
       apiUrl,
       {
         action: 'ai_example_batch',
+        translateOnly: options.translateOnly === true,
         items: list,
         save: options.save !== false,
         force: Boolean(options.force),
@@ -651,6 +653,7 @@ export async function resolveBestExample(word, options = {}) {
     if (aiRes.ok && aiRes.sentence) {
       return {
         example: aiRes.sentence,
+        context_translation: aiRes.context_translation,
         context_source: aiRes.reason === 'user_context_exists' ? 'user' : 'ai',
         provider: '',
         skipped: aiRes.skipped,

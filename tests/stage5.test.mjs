@@ -165,15 +165,15 @@ test('alignAndValidateBatchOutput_ enforces 1-to-1 idx/word matching and isolate
 
   const raw = '```json\n' + JSON.stringify({
     items: [
-      { idx: 0, word: 'salient', sentence: 'The most salient cue in our social VR study shaped avatar identity.' },
+      { idx: 0, word: 'salient', context_translation: '显著的线索塑造了身份。', sentence: 'The most salient cue in our social VR study shaped avatar identity.' },
       // Duplicate idx 0 should be ignored safely
-      { idx: 0, word: 'salient', sentence: 'A second duplicate salient sentence that must be ignored.' },
+      { idx: 0, word: 'salient', context_translation: '显著的线索塑造了身份。', sentence: 'A second duplicate salient sentence that must be ignored.' },
       // Swapped/misaligned word at idx 1
       { idx: 1, word: 'infer', sentence: 'We can infer the participant preference from gaze logs.' },
       // idx 2 omitted completely -> missing
       // idx 3 fails sentence validation (too short)
       { idx: 3, word: 'embodiment', sentence: 'Too short.' },
-      { idx: 4, word: 'nuance', sentence: 'Interviews revealed subtle nuance in how students felt in Glasgow labs.' },
+      { idx: 4, word: 'nuance', context_translation: '访谈揭示了微妙的差异。', sentence: 'Interviews revealed subtle nuance in how students felt in Glasgow labs.' },
     ],
   }) + '\n```';
 
@@ -218,6 +218,7 @@ test('bulk batch packs 25 words into 1 Helium call, skips user sentences, and re
         const out = inputJson.slice(0, 22).map(it => ({
           idx: it.idx,
           word: it.word,
+          context_translation: '这是例句的完整中文翻译。',
           sentence: `In our Glasgow social VR study, researchers carefully applied ${it.word} during analysis.`,
         }));
         out.push({ idx: 22, word: 'wrongword', sentence: 'A completely misaligned sentence about wrongword.' });
@@ -230,6 +231,7 @@ test('bulk batch packs 25 words into 1 Helium call, skips user sentences, and re
         const out = inputJson.map(it => ({
           idx: it.idx,
           word: it.word,
+          context_translation: '这是例句的完整中文翻译。',
           sentence: `Participants discussed ${it.word} while reviewing avatar identity transcripts.`,
         }));
         return makeGeminiResponse({ items: out });
@@ -260,6 +262,7 @@ test('bulk batch packs 25 words into 1 Helium call, skips user sentences, and re
   // Confirm vocab25 (repaired by fallback) was saved with context_source: 'ai'
   const vocab25Meta = JSON.parse(grid[25][metaCol]);
   assert.equal(vocab25Meta.context_source, 'ai');
+  assert.equal(vocab25Meta.context_translation, '这是例句的完整中文翻译。');
   assert.ok(vocab25Meta.context_sentence.includes('vocab25'));
 });
 
@@ -283,6 +286,7 @@ test('daily safety cap (12/20) and 5 RPM spacing guard switch automatically to 3
         items: inputJson.map(it => ({
           idx: it.idx,
           word: it.word,
+          context_translation: '这是例句的完整中文翻译。',
           sentence: `The researcher noted ${it.word} during the Glasgow avatar identity seminar.`,
         })),
       });
@@ -313,6 +317,7 @@ test('daily safety cap (12/20) and 5 RPM spacing guard switch automatically to 3
         items: inputJson.map(it => ({
           idx: it.idx,
           word: it.word,
+          context_translation: '这是例句的完整中文翻译。',
           sentence: `We documented ${it.word} carefully in the social VR evaluation report.`,
         })),
       });
@@ -342,6 +347,7 @@ test('Helium HTTP 429 switches immediately to 3.5 Flash-Lite and sets cooldown s
         items: inputJson.map(it => ({
           idx: it.idx,
           word: it.word,
+          context_translation: '这是例句的完整中文翻译。',
           sentence: `We observed ${it.word} across two social VR sessions in Glasgow.`,
         })),
       });
@@ -373,11 +379,12 @@ test('single new word routes directly to 3.5 Flash-Lite (preserving Helium quota
     props: { GEMINI_API_KEY: 'test-key' },
     fetchHandler: url => {
       calls.push(url);
-      return makeGeminiResponse({ sentence: 'We can infer avatar preference from subtle gaze patterns in social VR.' });
+      return makeGeminiResponse({ context_translation: '我们可以从细微的目光变化推断化身偏好。', sentence: 'We can infer avatar preference from subtle gaze patterns in social VR.' });
     },
   });
   const single = sandbox.handleAiExample_({ word: 'infer', meaning: '推断', pos: 'v.', save: false });
   assert.equal(single.ok, true);
+  assert.equal(single.context_translation, '我们可以从细微的目光变化推断化身偏好。');
   assert.equal(single.modelUsed, 'gemini-3.5-flash-lite');
   assert.equal(single.modelTier, 'fallback');
   assert.equal(single.primaryQuotaRemaining, 12);
@@ -486,10 +493,10 @@ test('frontend single-word resolveBestExample routes to fallback tier and fetchA
   assert.ok(!/AI\s*例句|AI\s*生成|Helium/i.test(html));
 
   const sw = readFileSync(resolve(ROOT, 'sw.js'), 'utf8');
-  assert.ok(sw.includes("SHELL_CACHE = 'hv-shell-v14'"));
+  assert.ok(sw.includes("SHELL_CACHE = 'hv-shell-v15'"));
 
   const appJs = readFileSync(resolve(ROOT, 'src/app.js'), 'utf8');
-  assert.ok(appJs.includes('hv-shell-v14'));
+  assert.ok(appJs.includes('hv-shell-v15'));
   assert.ok(appJs.includes('AI_BULK_BATCH_SIZE = 35'));
   assert.ok(appJs.includes('fetchAiExampleBatch'));
 });
@@ -518,4 +525,119 @@ test('current GAS round-trips a shared roster without adding rows or changing th
   const saved = JSON.parse(records[0].meta_json);
   assert.deepEqual(saved.todayPlan, todayPlan);
   assert.deepEqual(saved.review_log, [log]);
+});
+
+test('translate-only batch shares quota, preserves originals and skips concurrent or existing edits', async () => {
+  const items = ['keep', 'edit', 'skip', 'late'].map((word, i) => ({
+    id: `id-${i}`, word, context_sentence: `Please ${word} it.`,
+  }));
+  const rows = items.map(({ id, word, context_sentence }) => ({
+    id, word, reviewCount: 3, meta_json: JSON.stringify({
+      context_sentence, context_source: 'user', note: 'private', todayPlan: { dayKey: 'sample' },
+      context_translation: word === 'skip' ? '已翻译' : '',
+    }),
+  }));
+  let calls = 0;
+  const { sandbox, grid, headers } = loadGasSandbox({
+    props: { GEMINI_API_KEY: 'test-key' }, sheetRows: rows,
+    fetchHandler: (_, opts) => {
+      calls++;
+      const body = JSON.parse(opts.payload);
+      const prompt = body.contents[0].parts[0].text;
+      const input = JSON.parse(prompt.split('Input items (JSON):\n')[1]);
+      assert.deepEqual(input.map(i => i.word), ['keep', 'edit', 'late']);
+      assert.equal(input[0].sentence, 'Please keep it.');
+      assert.ok(!prompt.includes('private'));
+      assert.deepEqual(body.generationConfig.responseSchema.properties.items.items.required,
+        ['idx', 'word', 'context_translation']);
+      const col = headers.indexOf('meta_json');
+      grid[2][col] = JSON.stringify({ ...JSON.parse(grid[2][col]), context_sentence: 'New sentence.' });
+      grid[4][col] = JSON.stringify({ ...JSON.parse(grid[4][col]), context_translation: '手动修改' });
+      return makeGeminiResponse({ items: input.reverse().map(({ idx, word }) => ({
+        idx, word, sentence: 'Never replace the original.', context_translation: '请保留它。',
+      })) });
+    },
+  });
+  assert.equal(sandbox.dispatchAction_({ action: 'ping' }).contextTranslation, true);
+  const result = await fetchAiExampleBatch('test', items, {
+    translateOnly: true, fetchImpl: async (_, init) => {
+      const body = JSON.parse(init.body);
+      assert.equal(body.translateOnly, true);
+      return { ok: true, json: async () => sandbox.dispatchAction_(body) };
+    },
+  });
+  assert.equal(result.matchedCount, 1);
+  assert.equal(result.fallbackQuotaRemaining, 399);
+  const meta = sandbox.readAllRecords_().map(r => JSON.parse(r.meta_json));
+  assert.equal(meta[0].context_translation, '请保留它。');
+  assert.equal(meta[0].context_sentence, items[0].context_sentence);
+  assert.equal(meta[0].context_source, 'user');
+  assert.equal(meta[0].todayPlan.dayKey, 'sample');
+  assert.equal(meta[1].context_sentence, 'New sentence.');
+  assert.equal(meta[1].context_translation, '');
+  assert.equal(meta[2].context_translation, '已翻译');
+  assert.equal(meta[3].context_translation, '手动修改');
+  assert.equal(grid[1][headers.indexOf('reviewCount')], 3);
+  sandbox.handleAiExampleBatch_({ items, translateOnly: true });
+  assert.equal(calls, 1);
+});
+
+test('translation-only requests respect caps and retain the same original on missing-only repair', () => {
+  const items = makeWords(10).map(r => ({ ...r, context_sentence: `My sentence with ${r.word}.` }));
+  const payload = { translateOnly: true, items, save: false };
+  const today = new Date().toISOString().slice(0, 10);
+  const blocked = loadGasSandbox({ props: {
+    GEMINI_API_KEY: 'test-key', [`ai_pri_cnt_${today}`]: '12', [`ai_fb_cnt_${today}`]: '400',
+  } });
+  assert.equal(blocked.sandbox.handleAiExampleBatch_(payload).reason, 'quota_exceeded');
+  const requests = [];
+  const { sandbox } = loadGasSandbox({
+    props: { GEMINI_API_KEY: 'test-key' },
+    fetchHandler: (_, opts) => {
+      const input = JSON.parse(JSON.parse(opts.payload).contents[0].parts[0].text.split('Input items (JSON):\n')[1]);
+      requests.push(input);
+      return makeGeminiResponse({ items: input.map(({ idx, word }) => ({
+        idx, word, context_translation: requests.length === 1 && idx === 2 ? 'invalid' : '整句译文。',
+      })) });
+    },
+  });
+  const result = sandbox.handleAiExampleBatch_(payload);
+  assert.equal(result.matchedCount, 10);
+  assert.equal(result.repairedMissingCount, 1);
+  assert.deepEqual(requests[1], [{ idx: 0, word: items[2].word, sentence: items[2].context_sentence }]);
+});
+
+test('single AI pair survives frontend resolution and server save, and conflict priority keeps the pair together', async () => {
+  const { sandbox } = loadGasSandbox({
+    props: { GEMINI_API_KEY: 'test-key' }, sheetRows: [{ id: '1', word: 'keep' }],
+    fetchHandler: () => makeGeminiResponse({
+      sentence: 'I keep the spare key in my bag.', context_translation: '我把备用钥匙放在包里。',
+    }),
+  });
+  const result = await resolveBestExample('keep', {
+    id: '1', apiUrl: 'test', aiEnabled: true,
+    fetchImpl: async (_, init) => ({ ok: true, json: async () => sandbox.dispatchAction_(JSON.parse(init.body)) }),
+  });
+  assert.equal(result.context_translation, '我把备用钥匙放在包里。');
+  const meta = JSON.parse(result.record.meta_json);
+  assert.equal(meta.context_translation, result.context_translation);
+  const user = { metaRev: 1, context_source: 'user', context_sentence: 'Please keep it.', context_translation: '请保留它。' };
+  const generated = { ...meta, metaRev: 10 };
+  const merged = mergeRecordConflict(user, generated);
+  assert.equal(merged.context_translation, user.context_translation);
+  assert.equal(JSON.parse(merged.meta_json).context_translation, user.context_translation);
+  assert.equal(sandbox.mergeMeta_(user, generated, '', '').context_translation, user.context_translation);
+  assert.equal(sandbox.mergeMeta_(user, { context_sentence: 'Changed.' }, '', '').context_translation, '');
+});
+
+test('a bilingual example added before a legacy row has a schedule survives migration and reload', async () => {
+  const { migrateRecords } = await import('../src/migrate.js');
+  const pair = { schemaVersion: 2, metaRev: 5, context_sentence: 'Please keep it.',
+    context_translation: '请留着它。', context_source: 'ai' };
+  const row = { id: '1', word: 'keep', translation: '保留', meta_json: JSON.stringify(pair) };
+  const first = migrateRecords([row]).records;
+  const [again] = migrateRecords(first).records;
+  assert.equal(again.context_sentence, pair.context_sentence);
+  assert.equal(again.context_translation, pair.context_translation);
+  assert.equal(again.metaRev, 5);
 });

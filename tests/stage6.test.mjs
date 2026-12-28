@@ -107,6 +107,7 @@ test('batch generation rotates distinct sceneHints with zero adjacent duplicates
                   items: capturedInput.map(it => ({
                     idx: it.idx,
                     word: it.word,
+                    context_translation: '这是例句的完整中文翻译。',
                     sentence: `We remembered ${it.word} clearly during a quiet evening walk home.`,
                   })),
                 }),
@@ -160,7 +161,7 @@ test('popover UI exists with dictionary-only lookup and zero gesture/AI-label vi
   assert.ok(appJs.includes('bindSentenceWordLookup'));
   assert.ok(appJs.includes('openWordPopover'));
   assert.ok(appJs.includes('suppressNextFlip'));
-  assert.ok(appJs.includes('hv-shell-v14'));
+  assert.ok(appJs.includes('hv-shell-v15'));
   const openPopFn = appJs.slice(appJs.indexOf('async function openWordPopover'));
   const body = openPopFn.slice(0, openPopFn.indexOf('function positionWordPopover'));
   assert.ok(body.includes('lookupWordDetails'), 'Popover must use existing dictionary lookup');
