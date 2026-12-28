@@ -21,6 +21,7 @@ import {
   ratingFromSwipe,
 } from './srs.js';
 import { tokenizeContextSentence, lemmatizeWord } from './parser.js';
+import { cardMeaning, sortLibrary, todayRecap } from './cards.js';
 import { bindSentenceWordLookup } from './word-gestures.js';
 import { createReviewSound } from './sound.js';
 import { migrateRecords } from './migrate.js';
@@ -75,6 +76,7 @@ const state = {
   manualMeta: {},
   libQuery: '',
   libFilter: 'all',
+  recap: null,
   editingWordId: '',
   deleteConfirmArmed: false,
   isBackfilling: false,
@@ -134,6 +136,10 @@ const els = {
   startBtn: $('startBtn'),
   extraFromHomeBtn: $('extraFromHomeBtn'),
   backTodayBtn: $('backTodayBtn'),
+  reviewMetaHint: $('reviewMetaHint'),
+  recapNav: $('recapNav'),
+  recapPrev: $('recapPrev'),
+  recapNext: $('recapNext'),
   reviewCounter: $('reviewCounter'),
   reviewProgressBar: $('reviewProgressBar'),
   reviewProgressFill: $('reviewProgressFill'),
@@ -174,6 +180,8 @@ const els = {
   doneCount: $('doneCount'),
   lapsedCount: $('lapsedCount'),
   nextMeetingLabel: $('nextMeetingLabel'),
+  completeDate: $('completeDate'),
+  recapTodayBtn: $('recapTodayBtn'),
   completeSub: $('completeSub'),
   completeHomeBtn: $('completeHomeBtn'),
   completeExtraBtn: $('completeExtraBtn'),
@@ -201,6 +209,7 @@ const els = {
   manualSaveBtn: $('manualSaveBtn'),
   // Library
   libraryTotalCount: $('libraryTotalCount'),
+  librarySort: $('librarySort'),
   librarySearch: $('librarySearch'),
   libraryFilterChips: [...document.querySelectorAll('[data-lib-filter]')],
   backfillCard: $('backfillCard'),
@@ -305,7 +314,13 @@ function bindEvents() {
   els.extraFromHomeBtn.addEventListener('click', () => addExtraBacklogWords(5));
   els.completeExtraBtn.addEventListener('click', () => addExtraBacklogWords(5));
   els.completeHomeBtn.addEventListener('click', () => switchTab('today'));
-  els.backTodayBtn.addEventListener('click', () => switchTab('today'));
+  els.backTodayBtn.addEventListener('click', exitReview);
+  els.recapTodayBtn.addEventListener('click', () => {
+    const items = todayRecap(state.snapshot, state.records);
+    if (items.length) startSession({ items, index: 0 });
+  });
+  els.recapPrev.addEventListener('click', () => moveRecap(-1));
+  els.recapNext.addEventListener('click', () => moveRecap(1));
   els.emptyRefreshBtn.addEventListener('click', () => refreshFromSource(false));
   els.meRefreshBtn.addEventListener('click', () => refreshFromSource(false));
   els.exportJsonBtn.addEventListener('click', () => exportBackupJson());
@@ -338,6 +353,7 @@ function bindEvents() {
   });
 
   // Library & Backfill
+  els.librarySort.addEventListener('change', renderLibrary);
   els.librarySearch.addEventListener('input', () => {
     state.libQuery = els.librarySearch.value.trim().toLowerCase();
     renderLibrary();
@@ -415,9 +431,15 @@ function bindEvents() {
     if (state.view !== 'review') return;
     const tag = document.activeElement?.tagName;
     if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
-    if (e.key === 'Escape') { switchTab('today'); return; }
+    if (e.key === 'Escape') { exitReview(); return; }
+    if (state.recap && (e.key === 'ArrowLeft' || e.key === 'ArrowRight')) {
+      e.preventDefault();
+      moveRecap(e.key === 'ArrowLeft' ? -1 : 1);
+      return;
+    }
+    if ((tag === 'BUTTON' || tag === 'SUMMARY') && (e.key === ' ' || e.key === 'Enter')) return;
     if (!state.isFlipped && (e.key === ' ' || e.key === 'Enter')) { e.preventDefault(); flipCard(); return; }
-    if (state.isFlipped && (e.key === '1' || e.key === '2' || e.key === '3')) { e.preventDefault(); gradeCurrent(Number(e.key)); }
+    if (!state.recap && state.isFlipped && (e.key === '1' || e.key === '2' || e.key === '3')) { e.preventDefault(); gradeCurrent(Number(e.key)); }
   });
 
   window.addEventListener('online', () => { state.isOnline = true; renderSyncUI(); if (!FIXTURE_MODE) void flushQueue(); });
@@ -428,7 +450,7 @@ function bindSwipeGestures() {
   const card = els.flashcard;
   const threshold = 88;
   card.addEventListener('pointerdown', e => {
-    if (state.view !== 'review' || !state.isFlipped || state.isEditingContext || state.isGradingTransition) return;
+    if (state.recap || state.view !== 'review' || !state.isFlipped || state.isEditingContext || state.isGradingTransition) return;
     if (!els.wordPopover.hidden) return;
     if (e.target.closest('button, input, textarea, summary, pre')) return;
     swipeState.active = true;
@@ -507,7 +529,7 @@ function registerServiceWorker() {
   if (location.protocol !== 'https:' && !isLocal) { state.pwaStatus = '需 HTTPS 才可启用离线缓存'; return; }
   navigator.serviceWorker.register('./sw.js', { scope: './' })
     .then(reg => {
-      state.pwaStatus = reg.active ? '离线缓存已就绪（hv-shell-v11）' : '离线缓存安装中…';
+      state.pwaStatus = reg.active ? '离线缓存已就绪（hv-shell-v12）' : '离线缓存安装中…';
       if (reg.waiting) state.pwaStatus = '检测到新版本，刷新页面生效';
       renderMe();
     })
@@ -1128,13 +1150,12 @@ function renderLibrary() {
     return;
   }
 
-  els.libraryList.innerHTML = filtered.map(rec => {
+  els.libraryList.innerHTML = sortLibrary(filtered, els.librarySort.value).map(rec => {
     const hasCtx = Boolean(String(rec.context_sentence || '').trim());
     const tagClass = rec.dataFlag === 'needs_check' ? 'needs_check' : rec.srsState;
     const tagText = rec.dataFlag === 'needs_check'
       ? '待核对'
       : rec.srsState === 'mastered_check' ? '长间隔' : rec.srsState === 'new' ? '新词' : '复习中';
-    const fallbackLine = String(rec.translation || '').split('\n').find(l => l.trim() && !/^Pronunciation:/i.test(l.trim())) || '';
     return `
       <button class="lib-item" type="button" data-word-id="${escapeAttr(rec.id)}">
         <span class="lib-main">
@@ -1142,7 +1163,7 @@ function renderLibrary() {
             <i class="lib-ctx-dot ${hasCtx ? '' : 'missing'}" title="${hasCtx ? '已有语境句' : '缺语境句'}"></i>
             <strong>${escapeHtml(rec.word)}</strong>
           </span>
-          <small>${escapeHtml(rec.short_meaning || fallbackLine)}</small>
+          <small>${escapeHtml(cardMeaning(rec))}</small>
         </span>
         <span class="lib-tag ${tagClass}">${tagText}</span>
       </button>
@@ -1549,6 +1570,7 @@ function queueMutation(actionId, action, rec) {
 }
 
 function switchTab(tab) {
+  state.recap = null;
   resetSwipe();
   closeWordPopover();
   state.tab = tab;
@@ -1559,8 +1581,30 @@ function switchTab(tab) {
   render();
 }
 
-function startSession() {
-  if (!remainingWordIds().length) { state.view = 'complete'; render(); return; }
+// Recap has its own cursor. Never reopen or reset the graded snapshot.
+function moveRecap(step) {
+  const recap = state.recap;
+  if (!recap || recap.index + step < 0) return;
+  if (recap.index + step >= recap.items.length) { exitReview(); return; }
+  closeWordPopover();
+  recap.index += step;
+  state.isFlipped = false;
+  renderReviewCard();
+  els.cardFront.focus({ preventScroll: true });
+}
+
+function exitReview() {
+  if (!state.recap) { switchTab('today'); return; }
+  closeWordPopover();
+  state.recap = null;
+  state.isFlipped = false;
+  state.view = 'complete';
+  render();
+}
+
+function startSession(recap = null) {
+  state.recap = recap;
+  if (!recap && !remainingWordIds().length) { state.view = 'complete'; render(); return; }
   closeWordPopover();
   state.tab = 'today';
   state.isFlipped = false;
@@ -1579,6 +1623,7 @@ function flipCard() {
 }
 
 function openInlineEditor(flipFirst) {
+  if (state.recap) return;
   const rec = currentWordRecord();
   if (!rec) return;
   closeWordPopover();
@@ -1593,6 +1638,7 @@ function openInlineEditor(flipFirst) {
 }
 
 function gradeCurrent(rating) {
+  if (state.recap) return;
   const rec = currentWordRecord();
   if (state.view !== 'review' || !rec || !state.isFlipped || state.isGradingTransition) return;
   reviewSound.grade(rating);
@@ -1632,6 +1678,7 @@ function gradeCurrent(rating) {
 }
 
 function saveInlineContext() {
+  if (state.recap) return;
   const rec = currentWordRecord();
   if (!rec) return;
   const sentence = els.editSentenceInput.value.trim();
@@ -1732,6 +1779,7 @@ function remainingWordIds() {
 }
 
 function currentWordRecord() {
+  if (state.recap) return state.recap.items[state.recap.index];
   const nextId = remainingWordIds()[0];
   return nextId ? (state.records.find(r => r.id === nextId) || null) : null;
 }
@@ -1791,7 +1839,7 @@ function renderToday() {
   const streak = computeStreakDays(state.records);
   const extraAvail = availableBacklogCount();
 
-  els.studyDayLabel.textContent = `${snap.dayKey} · 伦敦学习日`;
+  els.studyDayLabel.textContent = snap.dayKey;
   els.streakChip.textContent = `连续 ${streak} 天`;
   if (remaining === 0 && totalToday > 0) {
     els.todayHeading.textContent = '今日已完成';
@@ -1818,11 +1866,19 @@ function renderReviewCard() {
   const rec = currentWordRecord();
   if (!rec) { state.view = 'complete'; render(); return; }
 
-  const total = state.snapshot.wordIds.length;
-  const currentNum = Math.min(total, state.snapshot.completedIds.length + 1);
+  const recap = state.recap;
+  const total = recap ? recap.items.length : state.snapshot.wordIds.length;
+  const currentNum = recap ? recap.index + 1 : Math.min(total, state.snapshot.completedIds.length + 1);
   const pct = total ? Math.round(((currentNum - 1) / total) * 100) : 0;
   const hasSentence = Boolean(rec.context_sentence && rec.context_sentence.trim());
 
+  els.backTodayBtn.textContent = recap ? '← 小结' : '← Today';
+  els.reviewMetaHint.textContent = recap ? '回顾 · 不评分' : '左忘 · 右记';
+  els.recapNav.hidden = !recap;
+  if (recap) {
+    els.recapPrev.disabled = recap.index === 0;
+    els.recapNext.textContent = currentNum === total ? '结束回顾' : '下一个';
+  }
   els.reviewCounter.textContent = `${currentNum} / ${total}`;
   els.reviewProgressFill.style.width = `${pct}%`;
   els.reviewProgressBar.setAttribute('aria-valuemax', String(total));
@@ -1841,15 +1897,17 @@ function renderReviewCard() {
     els.quickAddContextBtn.hidden = true;
   } else {
     els.contextBadge.hidden = true;
-    els.quickAddContextBtn.hidden = state.isFlipped;
+    els.quickAddContextBtn.hidden = Boolean(recap) || state.isFlipped;
   }
   els.flagBadge.hidden = rec.dataFlag !== 'needs_check';
 
   els.cardFront.hidden = state.isFlipped;
   els.cardBack.hidden = !state.isFlipped;
-  els.reviewActions.hidden = !state.isFlipped;
-  els.gradeRow.hidden = !state.isFlipped;
-  els.swipeTip.hidden = !state.isFlipped;
+  const canGrade = state.isFlipped && !recap;
+  els.reviewActions.hidden = !recap && !state.isFlipped;
+  els.gradeRow.hidden = !canGrade;
+  els.swipeTip.hidden = !canGrade;
+  els.editContextToggle.hidden = Boolean(recap);
 
   if (!state.isFlipped) {
     els.frontWord.textContent = rec.word;
@@ -1866,7 +1924,7 @@ function renderReviewCard() {
 
   els.backWord.textContent = rec.word;
   els.backPhoneticPos.textContent = [rec.phonetic, rec.pos].filter(Boolean).join(' · ');
-  els.backShortMeaning.textContent = rec.short_meaning || '展开下方查看详细释义';
+  els.backShortMeaning.textContent = cardMeaning(rec);
 
   if (Array.isArray(rec.collocations) && rec.collocations.length) {
     els.collocationsWrap.hidden = false;
@@ -1903,6 +1961,7 @@ function renderReviewCard() {
   els.fullDetailBox.open = false;
   els.fullTranslation.textContent = rec.translation || '无详细释义记录。';
 
+  if (recap) return;
   const previews = previewIntervals(rec, new Date(), { timeZone: STUDY_TIMEZONE, rolloverHour: STUDY_ROLLOVER_HOUR });
   els.intAgain.textContent = previews[RATING.AGAIN];
   els.intHard.textContent = previews[RATING.HARD];
@@ -1917,6 +1976,9 @@ function renderComplete() {
   const next = findNextUpcomingReview(state.records);
   const extraAvail = availableBacklogCount();
 
+  els.completeDate.dateTime = state.snapshot?.dayKey || '';
+  els.completeDate.textContent = els.completeDate.dateTime;
+  els.recapTodayBtn.hidden = !todayRecap(state.snapshot, state.records).length;
   els.doneCount.textContent = String(done);
   els.lapsedCount.textContent = String(lapsed);
   els.nextMeetingLabel.textContent = next ? next.label : '待定';
@@ -2007,6 +2069,7 @@ async function openWordPopover(rawWord, anchorEl, sentence, sourceRef = '') {
   state.popoverSourceRef = String(sourceRef || '').trim();
   state.popoverLookupMeta = null;
 
+  els.popAddBtn.hidden = Boolean(state.recap);
   els.popWord.textContent = word;
   els.popPhonetic.textContent = '';
   const existing = findByLemmaOrWord(word);
@@ -2074,6 +2137,7 @@ function positionWordPopover(anchorEl) {
 }
 
 function addWordFromPopover() {
+  if (state.recap) return;
   const word = state.popoverWord;
   if (!word || findByLemmaOrWord(word)) return;
 
