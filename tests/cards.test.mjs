@@ -67,3 +67,15 @@ test('recap follows the completed snapshot including extras, excluding deleted a
   assert.deepEqual(todayRecap(null, records), []);
   assert.deepEqual(todayRecap({ wordIds: ['z'], completedIds: [] }, records), []);
 });
+
+test('card back pairs the sentence with its translation before collocations and details', () => {
+  const html = readFileSync(new URL('../index.html', import.meta.url), 'utf8');
+  const ids = ['backWord', 'backShortMeaning', 'backContextText', 'backContextTranslation', 'collocationsWrap', 'fullDetailBox'];
+  let previous = html.indexOf('id="cardBack"');
+  for (const id of ids) {
+    const index = html.indexOf(`id="${id}"`);
+    assert.ok(index > previous, id);
+    previous = index;
+  }
+  assert.match(html, /id="backContextText"[^>]*><\/p>\s*<p id="backContextTranslation"/);
+});

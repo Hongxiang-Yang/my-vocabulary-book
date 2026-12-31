@@ -601,7 +601,7 @@ function registerServiceWorker() {
   if (location.protocol !== 'https:' && !isLocal) { state.pwaStatus = '需 HTTPS 才可启用离线缓存'; return; }
   navigator.serviceWorker.register('./sw.js', { scope: './' })
     .then(reg => {
-      state.pwaStatus = reg.active ? '离线缓存已就绪（hv-shell-v15）' : '离线缓存安装中…';
+      state.pwaStatus = reg.active ? '离线缓存已就绪（hv-shell-v16）' : '离线缓存安装中…';
       if (reg.waiting) state.pwaStatus = '检测到新版本，刷新页面生效';
       renderMe();
     })
@@ -2176,6 +2176,7 @@ function renderReviewCard() {
   els.backContextTranslation.textContent = translated;
   els.cardFront.hidden = state.isFlipped;
   els.cardBack.hidden = !state.isFlipped;
+  void reviewSound.show(rec, state.isFlipped);
   const canGrade = state.isFlipped && !recap;
   els.reviewActions.hidden = !recap && !state.isFlipped;
   els.gradeRow.hidden = !canGrade;
@@ -2185,7 +2186,6 @@ function renderReviewCard() {
   if (!state.isFlipped) {
     els.frontWord.textContent = rec.word;
     updateSwipeMode();
-    void reviewSound.show(rec);
     if (hasSentence) {
       els.frontContextWrap.hidden = false;
       renderHighlightedText(els.frontContext, rec.context_sentence, rec.word);

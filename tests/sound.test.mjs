@@ -305,3 +305,16 @@ test('a 404 recording uses a warmed local voice immediately, without retrying th
   assert.equal(spoken[1].voice, voice);
   assert.deepEqual(played, []);
 });
+
+test('flipping reads the word again once, ignoring rerenders and muted flips', async () => {
+  const { sound, played, spoken } = setup();
+  await sound.show(first);
+  await sound.show(first, true);
+  await sound.show({ ...first }, true);
+  assert.deepEqual(played, ['one', 'one']);
+  await sound.show(second);
+  sound.setEnabled(false);
+  await sound.show(second, true);
+  assert.deepEqual(played, ['one', 'one', 'two']);
+  assert.deepEqual(spoken, []);
+});

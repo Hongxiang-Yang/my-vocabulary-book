@@ -52,7 +52,7 @@ export function createReviewSound({ enabled, getAudioUrl }, browser = window) {
   let context, tone, audio, utterance, cue, resuming;
   let primed = false;
   let gradeId = 0;
-  let cardId, retry, timer;
+  let cardId, cardFlipped, retry, timer;
   let revision = 0;
   let quietUntil = 0;
 
@@ -317,8 +317,9 @@ export function createReviewSound({ enabled, getAudioUrl }, browser = window) {
 
   return {
     unlock, speak, grade, leave, suspend, preload,
-    show(record) {
-      if (cardId === record.id) return;
+    show(record, flipped = false) {
+      if (cardId === record.id && cardFlipped === flipped) return;
+      cardFlipped = flipped;
       cardId = record.id;
       return speak(record.word);
     },

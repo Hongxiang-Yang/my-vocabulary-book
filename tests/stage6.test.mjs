@@ -161,7 +161,7 @@ test('popover UI exists with dictionary-only lookup and zero gesture/AI-label vi
   assert.ok(appJs.includes('bindSentenceWordLookup'));
   assert.ok(appJs.includes('openWordPopover'));
   assert.ok(appJs.includes('suppressNextFlip'));
-  assert.ok(appJs.includes('hv-shell-v15'));
+  assert.ok(appJs.includes('hv-shell-v16'));
   const openPopFn = appJs.slice(appJs.indexOf('async function openWordPopover'));
   const body = openPopFn.slice(0, openPopFn.indexOf('function positionWordPopover'));
   assert.ok(body.includes('lookupWordDetails'), 'Popover must use existing dictionary lookup');
